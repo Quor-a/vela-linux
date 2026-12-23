@@ -33,6 +33,8 @@ const SYS_SYSINFO: u64 = 179;
 const SYS_RT_SIGPROCMASK: u64 = 135;
 const SYS_RT_SIGACTION: u64 = 134;
 const SYS_TGKILL: u64 = 131;
+const SYS_KILL: u64 = 129;
+const SIGCHLD: usize = 17;
 const SYS_RT_SIGRETURN: u64 = 139;
 const SYS_OPENAT: u64 = 56;
 const SYS_CLOSE: u64 = 57;
@@ -288,6 +290,10 @@ pub struct Process {
 pub struct ProcShared {
     next_pid: u64,
     exits: HashMap<u64, i64>,
+    /// 待投递信号（pid -> 信号号列表）；接收进程在 syscall 边界轮询
+    sigq: HashMap<u64, Vec<usize>>,
+    /// pid -> 父 pid
+    ppid: HashMap<u64, u64>,
 }
 
 /// fork 时父进程 CPU 快照（子进程从 svc+4 继续，x0=0）
@@ -421,7 +427,9 @@ impl Process {
             pipes: std::collections::HashSet::new(),
             pid: 1,
             children: Vec::new(),
-            shared: std::sync::Arc::new(std::sync::Mutex::new(ProcShared { next_pid: 2, exits: HashMap::new() })),
+            shared: std::sync::Arc::new(std::sync::Mutex::new(ProcShared {
+                next_pid: 2, exits: HashMap::new(), sigq: HashMap::new(), ppid: HashMap::from([(1, 0)]),
+            })),
             fork_pending: Vec::new(),
             sigactions: [0u64; 65],
             restorers: [0u64; 65],
@@ -430,7 +438,7 @@ impl Process {
     }
 
     /// 同步投递信号：栈上构造 ucontext，跳到 handler，返回地址设为 restorer。
-    fn deliver_signal(&mut self, cpu: &mut vela_cpu::Cpu, sig: usize, handler: u64, restorer: u64) {
+    fn deliver_signal(&mut self, cpu: &mut vela_cpu::Cpu, sig: usize, handler: u64, restorer: u64, resume: u64) {
         // rt_sigframe：guest 栈上留 ucontext；uc_mcontext 布局：
         // off 40: mcontext 起点；48..296: x0..x30；296: sp；304: pc；312: pstate
         let sp = (cpu.sp - 512) & !15u64;
@@ -440,7 +448,7 @@ impl Process {
             put(48 + i * 8, *r, &mut ctx);
         }
         put(296, cpu.sp, &mut ctx);
-        put(304, cpu.pc + 4, &mut ctx); // pc 指向 svc，恢复点应是下一条
+        put(304, resume, &mut ctx); // 恢复点：边界投递=svc 本身（重启语义），tgkill=svc+4
         put(312, 0x10, &mut ctx); // pstate: SP_EL0
         self.mem.write_bytes(sp, &ctx);
         cpu.sp = sp;
@@ -485,6 +493,29 @@ impl Process {
 
     /// 处理一条 svc 系统调用。返回值写 x0；exit 系设置 cpu.exit_code。
     pub fn syscall(&mut self, cpu: &mut vela_cpu::Cpu) -> i64 {
+        // 投递别的进程发来的信号（kill/SIGCHLD）：每次 syscall 边界轮询。
+        // rt_sigreturn 期间不投：嵌套帧会覆盖待恢复的 ucontext。
+        loop {
+            if cpu.x[8] == SYS_RT_SIGRETURN as u64 { break; }
+            let sig = {
+                let mut s = self.shared.lock().unwrap();
+                let q = s.sigq.entry(self.pid).or_default();
+                if q.is_empty() { break; }
+                q.remove(0)
+            };
+            let h = self.sigactions[sig];
+            if h != 0 {
+                self.deliver_signal(cpu, sig, h, self.restorers[sig], cpu.pc);
+                // 本次 syscall 被信号中断：不执行，handler 返回后从 svc+4 继续；
+                // 一次边界只投一个（嵌套帧会被 sigreturn 顶掉）
+                return 0;
+            } else if sig != SIGCHLD {
+                // 默认动作：终止（128+sig）
+                cpu.exit_code = Some(128 + sig as i64);
+                return 0;
+            }
+            // SIGCHLD 无 handler = 忽略
+        }
         let num = cpu.x[8];
         let a = |i: usize| cpu.x[i];
         {
@@ -499,7 +530,11 @@ impl Process {
                     std::eprintln!("[exit] pid={} code={}", self.pid, c0);
                 }
                 if self.pid != 1 {
-                    self.shared.lock().unwrap().exits.insert(self.pid, c0);
+                    let mut s = self.shared.lock().unwrap();
+                    s.exits.insert(self.pid, c0);
+                    if let Some(pp) = s.ppid.get(&self.pid).copied() {
+                        s.sigq.entry(pp).or_default().push(SIGCHLD);
+                    }
                 }
                 0
             }
@@ -515,6 +550,7 @@ impl Process {
                         s.next_pid += 1;
                         p
                     };
+                    self.shared.lock().unwrap().ppid.insert(child_pid, self.pid);
                     // 宿主 fd 引用是全局的：fork 让父+子各持一份
                     for v in self.fds.values_mut() { *v += 1; }
                     let mut snap = ForkSnap {
@@ -718,9 +754,39 @@ impl Process {
             }
             SYS_TGKILL => {
                 let sig = a(2) as usize;
-                let h = self.sigactions[sig];
-                if h != 0 {
-                    self.deliver_signal(cpu, sig, h, self.restorers[sig]);
+                let t = a(0) as u64;
+                if t == self.pid {
+                    let h = self.sigactions[sig];
+                    if h != 0 {
+                        self.deliver_signal(cpu, sig, h, self.restorers[sig], cpu.pc + 4);
+                    }
+                } else {
+                    let mut s = self.shared.lock().unwrap();
+                    if s.ppid.contains_key(&t) {
+                        s.sigq.entry(t).or_default().push(sig);
+                    } else {
+                        return -3; // ESRCH
+                    }
+                }
+                0
+            }
+            SYS_KILL => {
+                let sig = a(1) as usize;
+                let mut t = a(0) as i64;
+                if t < 0 { t = -t; } // 进程组：按代表 pid 处理
+                let t = t as u64;
+                if t == self.pid {
+                    let h = self.sigactions[sig];
+                    if h != 0 {
+                        self.deliver_signal(cpu, sig, h, self.restorers[sig], cpu.pc + 4);
+                    }
+                } else {
+                    let mut s = self.shared.lock().unwrap();
+                    if s.ppid.contains_key(&t) {
+                        s.sigq.entry(t).or_default().push(sig);
+                    } else {
+                        return -3;
+                    }
                 }
                 0
             }
