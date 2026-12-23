@@ -56,6 +56,7 @@ const SYS_PIPE2: u64 = 59;
 const SYS_CLONE: u64 = 220;
 const SYS_WAIT4: u64 = 260;
 const SYS_CLONE3: u64 = 435;
+const SYS_EXECVE: u64 = 221;
 const SYS_PRCTL: u64 = 167;
 const SYS_PRLIMIT64: u64 = 261;
 const SYS_GETRANDOM: u64 = 278;
@@ -728,6 +729,50 @@ impl Process {
                 if (unsafe { isatty(a(0) as i32) }) == 1 { 0 } else { ENOTTY }
             }
             SYS_GETPID | SYS_GETTID => self.pid as i64,
+            SYS_EXECVE => {
+                // 读 path / argv / envp（guest 内存里的指针数组，NULL 结尾）
+                let path = self.mem.read_cstr(a(0));
+                let read_ptr_vec = |mem: &Memory, base: u64| -> Vec<String> {
+                    let mut v = vec![];
+                    if base == 0 { return v; }
+                    let mut i = 0u64;
+                    loop {
+                        let p = u64::from_le_bytes(mem.read_bytes(base + i * 8, 8).try_into().unwrap());
+                        if p == 0 { break; }
+                        v.push(mem.read_cstr(p));
+                        i += 1;
+                    }
+                    v
+                };
+                let argv = read_ptr_vec(&self.mem, a(1));
+                let envp = read_ptr_vec(&self.mem, a(2));
+                let hpath = self.host_path(&path);
+                let elf = match std::fs::read(&hpath) {
+                    Ok(b) => b,
+                    Err(_) => return -2, // ENOENT
+                };
+                // 新镜像：内存 + 栈 + auxv 全部重建（fds/sigactions 保留 = exec 语义）
+                let np = Process::spawn_root(&elf, &argv, &envp, &self.root);
+                self.mem = np.mem;
+                self.brk = np.brk;
+                self.mmap_top = np.mmap_top;
+                self.entry = np.entry;
+                self.stack_top = np.stack_top;
+                // POSIX：exec 后已装信号处理器复位为默认；蹦床地址随旧镜像失效
+                self.sigactions = [0; 65];
+                self.restorers = [0; 65];
+                // CPU 跳新入口（svc 已消费，pc 直接指向 entry；信号蹦床随镜像重建）
+                cpu.x = [0; 31];
+                cpu.q = [[0; 2]; 32];
+                cpu.pc = np.entry;
+                cpu.sp = np.stack_top;
+                cpu.exit_code = None;
+                cpu.blocked = false;
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    std::eprintln!("[execve] path={} entry={:#x} argv={:?}", path, np.entry, argv);
+                }
+                0
+            }
             SYS_GETPPID => 0,
             // —— guest 永远是 root ——
             SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
