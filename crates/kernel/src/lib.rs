@@ -284,6 +284,13 @@ pub struct Process {
     shared: std::sync::Arc<std::sync::Mutex<ProcShared>>,
     /// fork 产生的待运行子进程（运行时取走）
     pub fork_pending: Vec<(Process, ForkSnap)>,
+    /// CLONE_VM 线程（同进程内多 Cpu，共享内存）
+    pub thread_pending: Vec<ThreadSpawn>,
+    live_threads: Vec<u64>,
+    next_tid: u64,
+    futexes: HashMap<u64, Vec<u64>>,
+    futex_woken: Vec<u64>,
+    cleartid: HashMap<u64, u64>,
 }
 
 /// 多进程共享状态：pid 分配 + 各进程退出码
@@ -294,6 +301,13 @@ pub struct ProcShared {
     sigq: HashMap<u64, Vec<usize>>,
     /// pid -> 父 pid
     ppid: HashMap<u64, u64>,
+}
+
+/// CLONE_VM 线程的 CPU 快照（共享内存，同 Process 多 Cpu）
+#[derive(Clone)]
+pub struct ThreadSpawn {
+    pub tid: u64,
+    pub snap: ForkSnap,
 }
 
 /// fork 时父进程 CPU 快照（子进程从 svc+4 继续，x0=0）
@@ -431,6 +445,12 @@ impl Process {
                 next_pid: 2, exits: HashMap::new(), sigq: HashMap::new(), ppid: HashMap::from([(1, 0)]),
             })),
             fork_pending: Vec::new(),
+            thread_pending: Vec::new(),
+            live_threads: vec![1],
+            next_tid: 2,
+            futexes: HashMap::new(),
+            futex_woken: Vec::new(),
+            cleartid: HashMap::new(),
             sigactions: [0u64; 65],
             restorers: [0u64; 65],
             root: root.clone(),
@@ -523,7 +543,7 @@ impl Process {
                 std::eprintln!("SYS {} a0={:#x} a1={:#x} a2={:#x} pc={:#x} lr={:#x}", num, a(0), a(1), a(2), cpu.pc, cpu.x[30]);
             }
             match num {
-            SYS_EXIT | SYS_EXIT_GROUP => {
+            SYS_EXIT_GROUP => {
                 let c0 = a(0) as i64;
                 cpu.exit_code = Some(c0);
                 if std::env::var("VELA_SYSTRACE").is_ok() {
@@ -538,11 +558,50 @@ impl Process {
                 }
                 0
             }
+            SYS_EXIT => {
+                // 线程退出：非最后一个线程只结束本 Cpu（-3 哨兵）；最后一个 = 进程退出
+                let c0 = a(0) as i64;
+                let tid = if cpu.tid != 0 { cpu.tid } else { self.pid };
+                self.live_threads.retain(|t| *t != tid);
+                if self.live_threads.is_empty() {
+                    cpu.exit_code = Some(c0);
+                    if self.pid != 1 {
+                        let mut s = self.shared.lock().unwrap();
+                        s.exits.insert(self.pid, c0);
+                        if let Some(pp) = s.ppid.get(&self.pid).copied() {
+                            s.sigq.entry(pp).or_default().push(SIGCHLD);
+                        }
+                    }
+                } else {
+                    // CHILD_CLEARTID：写 0 并 futex 唤醒 join 者
+                    if let Some(addr) = self.cleartid.remove(&tid) {
+                        self.mem.write_bytes(addr, &0u64.to_le_bytes());
+                        if let Some(q) = self.futexes.get_mut(&addr) {
+                            self.futex_woken.extend(q.drain(..));
+                        }
+                    }
+                    cpu.exit_code = Some(-3);
+                }
+                0
+            }
             SYS_CLONE => {
                 let flags = a(0);
-                if flags & 0x100 != 0 || flags & 0x200 != 0 {
-                    // CLONE_VM/CLONE_FS：线程共享内存，暂不支持
-                    -38
+                if flags & 0x100 != 0 {
+                    // CLONE_VM：同进程新线程（绿线程，共享内存）
+                    let tid = self.next_tid;
+                    self.next_tid += 1;
+                    let mut snap = ForkSnap {
+                        x: cpu.x, sp: if a(1) != 0 { a(1) } else { cpu.sp }, pc: cpu.pc + 4,
+                        n: cpu.n, z: cpu.z, c: cpu.c, v: cpu.v,
+                        q: cpu.q, tpidr: cpu.tpidr,
+                    };
+                    snap.x[0] = 0;
+                    if flags & 0x0008_0000 != 0 { snap.tpidr = a(3); } // CLONE_SET_TLS
+                    if flags & 0x0010_0000 != 0 { self.mem.write_bytes(a(2), &tid.to_le_bytes()); } // PARENT_SETTID
+                    if flags & 0x0020_0000 != 0 { self.cleartid.insert(tid, a(4)); } // CHILD_CLEARTID
+                    self.live_threads.push(tid);
+                    self.thread_pending.push(ThreadSpawn { tid, snap });
+                    tid as i64
                 } else {
                     let child_pid = {
                         let mut s = self.shared.lock().unwrap();
@@ -570,6 +629,12 @@ impl Process {
                         root: self.root.clone(),
                         pid: child_pid,
                         children: Vec::new(),
+                        thread_pending: Vec::new(),
+                        live_threads: vec![child_pid],
+                        next_tid: 2,
+                        futexes: HashMap::new(),
+                        futex_woken: Vec::new(),
+                        cleartid: HashMap::new(),
                         shared: self.shared.clone(),
                         fork_pending: Vec::new(),
                     };
@@ -737,6 +802,7 @@ impl Process {
                 0
             }
             SYS_SET_ROBUST_LIST => 0, // 99
+            115 => 0, // __NR_getrlimit 存根
             SYS_RSEQ => 0, // 293
             SYS_SET_TID_ADDRESS => 1, // tid = 1
             SYS_RT_SIGPROCMASK => 0,
@@ -794,7 +860,8 @@ impl Process {
             SYS_IOCTL => {
                 if (unsafe { isatty(a(0) as i32) }) == 1 { 0 } else { ENOTTY }
             }
-            SYS_GETPID | SYS_GETTID => self.pid as i64,
+            SYS_GETPID => self.pid as i64,
+            SYS_GETTID => if cpu.tid != 0 { cpu.tid as i64 } else { self.pid as i64 },
             SYS_EXECVE => {
                 // 读 path / argv / envp（guest 内存里的指针数组，NULL 结尾）
                 let path = self.mem.read_cstr(a(0));
@@ -859,7 +926,42 @@ impl Process {
             }
             SYS_PRLIMIT64 | SYS_SYSINFO | SYS_PRCTL => 0,
             SYS_FCNTL => 0,
-            SYS_FUTEX => 0, // 单线程 guest：uncontended 快路径，直接成功
+            SYS_FUTEX => {
+                // op 低 2 位：0=WAIT 1=WAKE；忽略 PRIVATE(128) 等高位
+                let op = a(1) & 0x7f;
+                let uaddr = a(0);
+                match op {
+                    // WAIT / WAIT_BITSET（bitset 版 glibc 用于 join/cond）
+                    0 | 9 => {
+                        // 已被唤醒 → 返回 0（阻塞重试的收尾）
+                        if let Some(p) = self.futex_woken.iter().position(|t| *t == cpu.tid) {
+                            self.futex_woken.remove(p);
+                            return 0;
+                        }
+                        let cur = u32::from_le_bytes(self.mem.read_bytes(uaddr, 4).try_into().unwrap());
+                        if cur != a(2) as u32 {
+                            return -11; // EAGAIN
+                        }
+                        self.futexes.entry(uaddr).or_default().push(cpu.tid);
+                        cpu.blocked = true;
+                        0
+                    }
+                    // WAKE / WAKE_BITSET
+                    1 | 10 => {
+                        let n = a(2) as usize;
+                        let mut woke = 0;
+                        if let Some(q) = self.futexes.get_mut(&uaddr) {
+                            while woke < n && !q.is_empty() {
+                                let t = q.remove(0);
+                                self.futex_woken.push(t);
+                                woke += 1;
+                            }
+                        }
+                        woke as i64
+                    }
+                    _ => 0,
+                }
+            }
             SYS_DUP | SYS_DUP3 => {
                 let fd = a(0) as i32;
                 let r = unsafe { fcntl(fd, 0 /* F_DUPFD */, 0) };

@@ -42,6 +42,7 @@ pub struct Cpu {
     /// 退出码（kernel 通过 syscall 处理器设置）
     pub exit_code: Option<i64>,
     pub blocked: bool,
+    pub tid: u64, // 0 = 主线程
     /// 线程指针（TPIDR_EL0，用户态模拟）
     pub tpidr: u64,
     /// 最小 SIMD 支持：32 个向量寄存器，各存 [低64位, 高64位]
@@ -61,6 +62,7 @@ impl Cpu {
             syscall: None,
             exit_code: None,
             blocked: false,
+            tid: 0,
             tpidr: 0,
             q: [[0; 2]; 32],
         }
