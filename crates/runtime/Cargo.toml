@@ -1,0 +1,8 @@
+[package]
+name = "vela-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vela-kernel = { path = "../kernel" }
+vela-cpu = { path = "../cpu" }
