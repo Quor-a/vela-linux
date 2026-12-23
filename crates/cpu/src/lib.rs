@@ -41,6 +41,7 @@ pub struct Cpu {
     pub syscall: Option<Box<dyn FnMut(&mut Cpu, u64) -> i64>>,
     /// 退出码（kernel 通过 syscall 处理器设置）
     pub exit_code: Option<i64>,
+    pub blocked: bool,
     /// 线程指针（TPIDR_EL0，用户态模拟）
     pub tpidr: u64,
     /// 最小 SIMD 支持：32 个向量寄存器，各存 [低64位, 高64位]
@@ -59,6 +60,7 @@ impl Cpu {
             v: false,
             syscall: None,
             exit_code: None,
+            blocked: false,
             tpidr: 0,
             q: [[0; 2]; 32],
         }
@@ -90,6 +92,9 @@ impl Cpu {
 
     /// 执行直到 exit 系 syscall（kernel 设置 exit_code）。
     pub fn run<M: GuestMem>(&mut self, mem: &mut M) -> i64 {
+        if std::env::var("VELA_SYSTRACE").is_ok() {
+            std::eprintln!("[cpu] run start pc={:#x} x0={:#x} x30={:#x} sp={:#x} blocked={}", self.pc, self.x[0], self.x[30], self.sp, self.blocked);
+        }
         let trace = std::env::var("VELA_TRACE").is_ok();
         let max_steps: u64 = std::env::var("VELA_MAX_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let mut steps = 0u64;
@@ -131,6 +136,11 @@ impl Cpu {
             }
             let pc0 = self.pc;
             self.step(i, mem);
+            if self.blocked {
+                // 让出：pc 停在 svc 上，恢复后重试本 syscall
+                self.blocked = false;
+                return i64::MIN;
+            }
             if self.pc == pc0 {
                 self.pc = pc0 + 4;
             }
@@ -140,7 +150,7 @@ impl Cpu {
         }
     }
 
-    fn step<M: GuestMem>(&mut self, i: u32, mem: &mut M) -> Option<u64> {
+    pub fn step<M: GuestMem>(&mut self, i: u32, mem: &mut M) -> Option<u64> {
         let pc = self.pc;
         let mut jumped = false;
 
@@ -762,12 +772,17 @@ impl Cpu {
         else if i & 0xFFE0_001F == 0xD400_0001 {
             let num = self.x[8]; // x8 为 syscall 号
             let mut f = self.syscall.take();
+            let pc0 = self.pc;
             let ret = match &mut f {
                 Some(g) => g(self, num),
                 None => panic!("no syscall handler"),
             };
             self.syscall = f;
-            self.w(0, ret as u64);
+            // 内核若已改 pc（信号投递/rt_sigreturn），x0 已由内核设置，勿覆盖
+            // blocked（EAGAIN 让出）时不写返回值，保留寄存器现场供重试
+            if self.pc == pc0 && !self.blocked {
+                self.w(0, ret as u64);
+            }
         }
         // ---- Load/Store 家族 ----
         // PAIR: STP/LDP (bits30-25 = 101000? 用 (i & 0x7C00_0000) == 0x2800_0000 判定)
@@ -981,7 +996,7 @@ impl Cpu {
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
         // CMEQ #0 / CMLE #0（零立即数变体）：0x0E209800=cmeq v0.8b, v0.8b, #0
-        else if i & 0xBFE0_FC00 == 0x0E20_9800 {
+        else if i & 0xBFE0_FC00 == 0x0E20_9800 && (i >> 16) & 0x1F == 0 {
             let q = (i >> 30) & 1;
             let sz = (i >> 22) & 3;
             let rn = (i >> 5) & 0x1F;
@@ -1075,6 +1090,33 @@ impl Cpu {
             let base = idx * ebytes;
             for k in 0..ebytes {
                 if base + k < 8 { lo[base + k] = src[k]; } else { hi[base + k - 8] = src[k]; }
+            }
+            self.q[rd as usize][0] = u64::from_le_bytes(lo);
+            self.q[rd as usize][1] = u64::from_le_bytes(hi);
+        }
+        // INS (element→element)：Vd.T[dst] ← Vn.T[src]（U=1，bits23-21=000，bit15=0，bit10=1）
+        // imm5 = 目标索引（(idx<<(sz+1)) | 1<<sz，低位连续 1），imm4 >> (3-sz) = 源索引
+        else if (i >> 24) & 0x1F == 0b01110 && (i >> 21) & 7 == 0 && (i >> 29) & 1 == 1
+            && (i >> 15) & 1 == 0 && i & 0x400 != 0 && (i >> 16) & 0x1F != 0 {
+            let imm5 = (i >> 16) & 0x1F;
+            let imm4 = (i >> 11) & 0xF;
+            let sz = if imm5 == 0 { 0 } else { imm5.trailing_zeros().min(3) } as usize;
+            let rn = (i >> 5) & 0x1F;
+            let rd = i & 0x1F;
+            let ebytes = 1usize << sz;
+            let dst_idx = (imm5 as usize) >> (sz + 1);
+            let src_idx = (imm4 as usize) >> sz;
+            let src = self.q[rn as usize];
+            let mut lo = self.q[rd as usize][0].to_le_bytes();
+            let mut hi = self.q[rd as usize][1].to_le_bytes();
+            let sbase = src_idx * ebytes;
+            let dbase = dst_idx * ebytes;
+            let mut bytes = [0u8; 8];
+            for k in 0..ebytes {
+                bytes[k] = if sbase + k < 8 { (src[0].to_le_bytes())[sbase + k] } else { (src[1].to_le_bytes())[sbase + k - 8] };
+            }
+            for k in 0..ebytes {
+                if dbase + k < 8 { lo[dbase + k] = bytes[k]; } else { hi[dbase + k - 8] = bytes[k]; }
             }
             self.q[rd as usize][0] = u64::from_le_bytes(lo);
             self.q[rd as usize][1] = u64::from_le_bytes(hi);
@@ -1327,7 +1369,7 @@ impl Cpu {
             let _ = (&a, &b);
         }
         // CMLE（向量）：vN <= 0 → 全 1（汇编实测 6e2098a2=cmle v.16b：opcode 100110，bit21=0）
-        else if i & 0xBFE0_FC00 == 0x2E20_9800 {
+        else if i & 0xBFE0_FC00 == 0x2E20_9800 && (i >> 16) & 0x1F == 0 {
             let q = (i >> 30) & 1;
             let sz = (i >> 22) & 3;
             let rn = (i >> 5) & 0x1F;
@@ -1391,7 +1433,7 @@ impl Cpu {
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
         // CMEQ #0 / CMLE #0（零立即数变体）：0x0E209800=cmeq v0.8b, v0.8b, #0
-        else if i & 0xBFE0_FC00 == 0x0E20_9800 {
+        else if i & 0xBFE0_FC00 == 0x0E20_9800 && (i >> 16) & 0x1F == 0 {
             let q = (i >> 30) & 1;
             let sz = (i >> 22) & 3;
             let rn = (i >> 5) & 0x1F;
@@ -1584,6 +1626,7 @@ impl Cpu {
             a[..8].copy_from_slice(&self.q[rn as usize][0].to_le_bytes());
             a[8..].copy_from_slice(&self.q[rn as usize][1].to_le_bytes());
             let mut out = [0u8; 16];
+            let rdz = |b: &[u8]| -> u64 { let mut x = [0u8; 8]; x[..b.len()].copy_from_slice(b); u64::from_le_bytes(x) };
             let lanes = if q == 1 { 16 } else { 8 } / esz;
             match opcode {
                 0b000001 => {
@@ -1648,13 +1691,98 @@ impl Cpu {
                         out[k * esz..k * esz + esz].copy_from_slice(&b[..esz]);
                     }
                 }
+                0b000101 => {
+                    // SSRA (U=0) / USRA (U=1)：右移并累加到 Vd（wrapping），shift = esz*16 - immh:immb
+                    let shift = (esz * 16).checked_sub(imm7 as usize).unwrap_or(0);
+                    let mut d = [0u8; 16];
+                    d[..8].copy_from_slice(&self.q[rd as usize][0].to_le_bytes());
+                    d[8..].copy_from_slice(&self.q[rd as usize][1].to_le_bytes());
+                    for k in 0..lanes {
+                        let sh = if u == 0 {
+                            let sv = match esz {
+                                1 => (a[k] as i8) as i64,
+                                2 => (u16::from_le_bytes(a[k * 2..k * 2 + 2].try_into().unwrap()) as i16) as i64,
+                                4 => (u32::from_le_bytes(a[k * 4..k * 4 + 4].try_into().unwrap()) as i32) as i64,
+                                _ => i64::from_le_bytes(a[k * 8..k * 8 + 8].try_into().unwrap()),
+                            };
+                            if sv < 0 { sv >> shift } else { (sv as u64 >> shift) as i64 }
+                        } else {
+                            (rdz(&a[k * esz..k * esz + esz]) >> shift) as i64
+                        };
+                        let acc = match esz {
+                            1 => (d[k] as i8) as i64,
+                            2 => (u16::from_le_bytes(d[k * 2..k * 2 + 2].try_into().unwrap()) as i16) as i64,
+                            4 => (u32::from_le_bytes(d[k * 4..k * 4 + 4].try_into().unwrap()) as i32) as i64,
+                            _ => i64::from_le_bytes(d[k * 8..k * 8 + 8].try_into().unwrap()),
+                        };
+                        let v = acc.wrapping_add(sh);
+                        out[k * esz..k * esz + esz].copy_from_slice(&v.to_le_bytes()[..esz]);
+                    }
+                }
+                0b001001 => {
+                    // SRSHR (U=0) / URSHR (U=1)：带舍入的右移：先加 1<<(shift-1)
+                    let shift = (esz * 16).checked_sub(imm7 as usize).unwrap_or(0);
+                    for k in 0..lanes {
+                        let uv = rdz(&a[k * esz..k * esz + esz]);
+                        let v = if shift == 0 {
+                            uv
+                        } else {
+                            let half = 1u128 << (shift - 1);
+                            if u == 0 {
+                                let sv: i128 = match esz {
+                                    1 => (uv as u8) as i8 as i128,
+                                    2 => (uv as u16) as i16 as i128,
+                                    4 => (uv as u32) as i32 as i128,
+                                    _ => (uv as i64) as i128,
+                                };
+                                let s = sv + half as i128;
+                                if s < 0 { ((s >> shift) as i64) as u64 } else { ((s >> shift) as u64) }
+                            } else {
+                                (((uv as u128 + half) >> shift) as u64)
+                            }
+                        };
+                        out[k * esz..k * esz + esz].copy_from_slice(&v.to_le_bytes()[..esz]);
+                    }
+                }
+                0b011101 => {
+                    // SQSHL (U=0) / UQSHL (U=1)：饱和移位（左移饱和；负 shift 右移不饱和）
+                    let t = imm7 as i64 - esz as i64 * 8;
+                    let maxv = match esz { 1 => 0x7Fu64, 2 => 0x7FFF, 4 => 0x7FFF_FFFF, _ => 0x7FFF_FFFF_FFFF_FFFF };
+                    let minv = match esz { 1 => 0x80u64, 2 => 0x8000, 4 => 0x8000_0000, _ => 0x8000_0000_0000_0000 };
+                    let umax = match esz { 1 => 0xFFu64, 2 => 0xFFFF, 4 => 0xFFFF_FFFF, _ => u64::MAX };
+                    for k in 0..lanes {
+                        let uv = rdz(&a[k * esz..k * esz + esz]);
+                        let v = if u == 1 {
+                            if uv == 0 { 0 } else if t >= esz as i64 * 8 { umax } else if t >= 0 {
+                                let s = (uv as u128) << t;
+                                if s > umax as u128 { umax } else { s as u64 }
+                            } else { uv >> (-t) as u32 }
+                        } else {
+                            let sv = match esz {
+                                1 => (uv as u8) as i8 as i64,
+                                2 => (uv as u16) as i16 as i64,
+                                4 => (uv as u32) as i32 as i64,
+                                _ => uv as i64,
+                            };
+                            if sv == 0 { 0 } else if t >= esz as i64 * 8 { if sv < 0 { minv } else { maxv } }
+                            else if t >= 0 {
+                                let smin = match esz { 1 => -128i128, 2 => -32768, 4 => -2147483648, _ => -9223372036854775808 };
+                                let s = (sv as i128) << t;
+                                if s > maxv as i128 { maxv } else if s < smin { minv } else { s as u64 }
+                            } else {
+                                if sv < 0 { ((sv >> (-t)) as u64) } else { (sv >> (-t)) as u64 }
+                            }
+                        };
+                        out[k * esz..k * esz + esz].copy_from_slice(&v.to_le_bytes()[..esz]);
+                    }
+                }
                 _ => panic!("unimplemented vector shift opcode={} insn={:#x}", opcode, i),
             }
             self.q[rd as usize][0] = u64::from_le_bytes(out[0..8].try_into().unwrap());
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
         // CMEQ #0 / CMLE #0（零立即数变体）：0x0E209800=cmeq v0.8b, v0.8b, #0
-        else if i & 0xBFE0_FC00 == 0x0E20_9800 {
+        else if i & 0xBFE0_FC00 == 0x0E20_9800 && (i >> 16) & 0x1F == 0 {
             let q = (i >> 30) & 1;
             let sz = (i >> 22) & 3;
             let rn = (i >> 5) & 0x1F;
@@ -1789,11 +1917,52 @@ impl Cpu {
                 } else if a < b { self.n = true; self.z = false; self.c = false; self.v = false; }
                 else if a == b { self.n = false; self.z = true; self.c = true; self.v = false; }
                 else { self.n = false; self.z = false; self.c = true; self.v = false; }
-            } else if (i >> 10) & 0x3F == 0b100011 {
-                // FCSEL：cond 在 bits15-12
+            } else if (i >> 21) & 1 == 1 && (i >> 10) & 3 == 0b11 {
+                // FCSEL：cond 在 bits15-12；结果零扩展（S 低 4 字节，H 低 2 字节）
                 let cond = (i >> 12) & 0xF;
                 let chosen = if self.check_cond(cond) { rn_d } else { rm_d };
-                self.q[rd as usize] = chosen;
+                match ftype {
+                    1 => self.q[rd as usize] = chosen,
+                    0 => self.q[rd as usize] = [chosen[0] & 0xFFFF_FFFF, 0],
+                    _ => self.q[rd as usize] = [chosen[0] & 0xFFFF, 0],
+                }
+            } else if (i >> 21) & 1 == 1 && (i >> 10) & 3 == 0b01 {
+                // FCCMP：cond 成立 → NZCV = 比较(Vn, Vm 或 #0.0)；否则 NZCV = cond2(bits3-0)
+                let h2f = |b: [u64; 2]| -> f64 {
+                    let h = b[0] as u16;
+                    let s = ((h >> 15) & 1) as u32;
+                    let e = ((h >> 10) & 0x1F) as u32;
+                    let m = (h & 0x3FF) as u32;
+                    let bits = if e == 0 {
+                        if m == 0 { s << 31 } else {
+                            let mut ee = 113u32; let mut mm = m;
+                            while mm & 0x400 == 0 { mm <<= 1; ee -= 1; }
+                            mm &= 0x3FF; (s << 31) | (ee << 23) | mm
+                        }
+                    } else if e == 31 {
+                        (s << 31) | (0xFF << 23) | (if m != 0 { 0x200_000 | (m << 13) } else { 0 })
+                    } else {
+                        (s << 31) | ((e + 127 - 15) << 23) | (m << 13)
+                    };
+                    f32::from_bits(bits) as f64
+                };
+                let (a, b) = if ftype == 1 {
+                    (v_rn(), if rm == 31 { 0.0 } else { v_rm() })
+                } else if ftype == 2 {
+                    (h2f(self.q[rn as usize]), if rm == 31 { 0.0 } else { h2f(self.q[rm as usize]) })
+                } else {
+                    (s_rn() as f64, if rm == 31 { 0.0 } else { s_rm() as f64 })
+                };
+                if self.check_cond((i >> 12) & 0xF) {
+                    if a.is_nan() || b.is_nan() {
+                        self.n = true; self.z = true; self.c = true; self.v = true;
+                    } else if a < b { self.n = true; self.z = false; self.c = false; self.v = false; }
+                    else if a == b { self.n = false; self.z = true; self.c = true; self.v = false; }
+                    else { self.n = false; self.z = false; self.c = true; self.v = false; }
+                } else {
+                    let nzcv = (i & 0xF) as u8;
+                    self.n = nzcv & 8 != 0; self.z = nzcv & 4 != 0; self.c = nzcv & 2 != 0; self.v = nzcv & 1 != 0;
+                }
             } else if (i >> 10) & 0x3F == 0b000000 {
                 // 转换族：Rm 选 op；sf=bit31（int→fp 的源宽 / fp→int 的目标宽）
                 let sf = i >> 31 & 1;
@@ -1967,7 +2136,7 @@ impl Cpu {
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
         // CMEQ #0 / CMLE #0（零立即数变体）：0x0E209800=cmeq v0.8b, v0.8b, #0
-        else if i & 0xBFE0_FC00 == 0x0E20_9800 {
+        else if i & 0xBFE0_FC00 == 0x0E20_9800 && (i >> 16) & 0x1F == 0 {
             let q = (i >> 30) & 1;
             let sz = (i >> 22) & 3;
             let rn = (i >> 5) & 0x1F;
@@ -1995,6 +2164,69 @@ impl Cpu {
         }
         // AdvSIMD 三寄存器向量通用组：bits28-24=01110（EXT、向量移位立即数等
         // 已在前面的分支处理；TBL/TBX 落到 default panic）
+        // by-element 拓宽乘法（d 形式）：UMLAL/SMLAL/UMLSL/SMLSL{2} Vd.2D, Vn.{2S|4S}, Vm.S[idx]
+        else if (i >> 24) & 0x1F == 0x0F && (i >> 26) & 1 == 1 && (i >> 10) & 1 == 0
+            && matches!((i >> 12) & 0xF, 0x2 | 0x6) {
+            let q = ((i >> 30) & 1) as usize; // bit30 = "2" 形式（高半源）
+            let u = (i >> 29) & 1;
+            let sub = (i >> 14) & 1 == 1; // bit14: 0=LAL 1=LSL
+            let idx = (((i >> 11) & 1) << 1 | (i >> 21) & 1) as usize;
+            let rn = (i >> 5) & 0x1F;
+            let rm = (i >> 16) & 0x1F;
+            let rd = i & 0x1F;
+            let mut va = [0u8; 16];
+            let mut vb = [0u8; 16];
+            for (j, w) in self.q[rn as usize].iter().enumerate() {
+                va[j * 8..j * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            for (j, w) in self.q[rm as usize].iter().enumerate() {
+                vb[j * 8..j * 8 + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            for k in 0..2usize {
+                let off = q * 8 + k * 4;
+                let a = u32::from_le_bytes(va[off..off + 4].try_into().unwrap());
+                let b = u32::from_le_bytes(vb[idx * 4..idx * 4 + 4].try_into().unwrap());
+                let p: i64 = if u == 1 {
+                    (a as u64 as i64).wrapping_mul(b as u64 as i64)
+                } else {
+                    (a as i32 as i64).wrapping_mul(b as i32 as i64)
+                };
+                let acc = self.q[rd as usize][k];
+                let v = if sub { acc.wrapping_sub(p as u64) } else { acc.wrapping_add(p as u64) };
+                self.q[rd as usize][k] = v;
+            }
+        }
+        // stlur/ldlur（RCpc2 LDSTUR，32/64 位）：语义 = 普通非缩放偏移 load/store
+        else if matches!((i >> 22) & 0x3FF, 0x164 | 0x165 | 0x364 | 0x365) {
+            let store = (i >> 22) & 1 == 0;
+            let size = if (i >> 31) & 1 == 1 { 8usize } else { 4 };
+            let imm = ((i >> 12) & 0x1FF) as u64;
+            let imm = if imm & 0x100 != 0 { imm | !0x1FF } else { imm }; // 符号扩展 9 位
+            let rn = (i >> 5) & 0x1F;
+            let rt = i & 0x1F;
+            let addr = if rn == 31 { self.sp } else { self.x[rn as usize] }.wrapping_add(imm);
+            if store {
+                let v = self.x[rt as usize];
+                let b = v.to_le_bytes()[..size].to_vec();
+                mem.write(addr, &b);
+            } else {
+                let mut b = vec![0u8; size];
+                mem.read(addr, &mut b);
+                b.resize(8, 0);
+                self.x[rt as usize] = u64::from_le_bytes(b.try_into().unwrap());
+            }
+        }
+        // XAR（SHA3）：Vd.2D[k] = ror64(Vn[k] ^ Vm[k], imm6)；bit23=1、bits22-21=00、bits31-30=11
+        else if (i >> 24) & 0x3F == 0b001110 && (i >> 23) & 1 == 1 && (i >> 21) & 3 == 0 && (i >> 30) & 3 == 0b11 {
+            let imm = ((i >> 10) & 0x3F) as u32;
+            let rn = (i >> 5) & 0x1F;
+            let rm = (i >> 16) & 0x1F;
+            let rd = i & 0x1F;
+            for k in 0..2 {
+                let x = self.q[rn as usize][k] ^ self.q[rm as usize][k];
+                self.q[rd as usize][k] = x.rotate_right(imm);
+            }
+        }
         else if (i >> 24) & 0x1F == 0x0E {
             let q = (i >> 30) & 1;
             let u = (i >> 29) & 1;
@@ -2326,7 +2558,7 @@ impl Cpu {
                         out[(h + k) * esz..(h + k) * esz + esz].copy_from_slice(&v2.to_le_bytes()[..esz]);
                     }
                 }
-                0b110011 | 0b110101 | 0b110111 | 0b111111 | 0b111101 | 0b111001 | 0b111110 => {
+                0b110011 | 0b110101 | 0b110111 | 0b111111 | 0b111101 | 0b111001 | 0b111110 | 0b110001 => {
                     // 向量浮点 3 寄存器（size 编码：0=fadd/fmul/fdiv/fmax/fmla f32，1=f64，
                     // 2=fsub/fmin/fcmgt f32，3=f64；qemu 实测编码）
                     let fe = if size & 1 == 1 { 8usize } else { 4 };
@@ -2374,12 +2606,39 @@ impl Cpu {
                             }
                         }
                         0b111101 => {
+                            if u == 1 {
+                                // FMAXP (sz0/1) / FMINP (sz2/3)：成对（前半取自 Vn，后半取自 Vm）
+                                let mn = size >= 2;
+                                let h = lanes_f / 2;
+                                for k in 0..h {
+                                    let (a1, a2) = (rdf(&va, 2 * k), rdf(&va, 2 * k + 1));
+                                    let (b1, b2) = (rdf(&vb, 2 * k), rdf(&vb, 2 * k + 1));
+                                    let r1 = if mn { a1.min(a2) } else { a1.max(a2) };
+                                    let r2 = if mn { b1.min(b2) } else { b1.max(b2) };
+                                    wrf(&mut out, k, r1);
+                                    wrf(&mut out, h + k, r2);
+                                }
+                            } else {
                             // FMAX (sz0/1) / FMIN (sz2/3)
                             let mn = size >= 2;
                             for k in 0..lanes_f {
                                 let (a, b) = (rdf(&va, k), rdf(&vb, k));
                                 let r = if mn { a.min(b) } else { a.max(b) };
                                 wrf(&mut out, k, r);
+                            }
+                            }
+                        }
+                        0b110001 => {
+                            // FMAXNMP (sz0/1) / FMINNMP (sz2/3)：成对，NaN 传播
+                            let mn = size >= 2;
+                            let h = lanes_f / 2;
+                            for k in 0..h {
+                                let (a1, a2) = (rdf(&va, 2 * k), rdf(&va, 2 * k + 1));
+                                let (b1, b2) = (rdf(&vb, 2 * k), rdf(&vb, 2 * k + 1));
+                                let r1 = if a1.is_nan() || a2.is_nan() { f64::NAN } else if mn { a1.min(a2) } else { a1.max(a2) };
+                                let r2 = if b1.is_nan() || b2.is_nan() { f64::NAN } else if mn { b1.min(b2) } else { b1.max(b2) };
+                                wrf(&mut out, k, r1);
+                                wrf(&mut out, h + k, r2);
                             }
                         }
                         0b111001 => {
@@ -2561,8 +2820,43 @@ impl Cpu {
                     // 零立即数比较（bits20-16=00000）：
                     // 100010: U=0 CMGT(>0) / U=1 CMLE(<=0)；100110: CMEQ(==0)
                     if rm != 0 {
-                        panic!("unimplemented vec3 opcode={} rm={} insn={:#x}", opcode, rm, i);
-                    }
+                        // FRINTx 向量（bits20-16=00001）：op 0b100010 → N(sz0/1)/A 或 P/I(sz2/3)；
+                        // op 0b100110 → M(sz0/1) 或 Z/X(sz2/3)。fe 由 bit22 定，U 区分变体。
+                        let fe = if (i >> 22) & 1 == 1 { 8usize } else { 4 };
+                        let lanes_f = (if (i >> 30) & 1 == 1 { 16usize } else { 8 }) / fe;
+                        let rint_n = |x: f64| -> f64 {
+                            if !x.is_finite() { return x; }
+                            let t = x.trunc(); let f = x - t;
+                            if f.abs() < 0.5 { t }
+                            else if f.abs() > 0.5 { if x > 0.0 { t + 1.0 } else { t - 1.0 } }
+                            else { if (t as i64) % 2 == 0 { t } else if x > 0.0 { t + 1.0 } else { t - 1.0 } }
+                        };
+                        for k in 0..lanes_f {
+                            let x = if fe == 4 {
+                                f32::from_le_bytes(va[k * 4..k * 4 + 4].try_into().unwrap()) as f64
+                            } else {
+                                f64::from_le_bytes(va[k * 8..k * 8 + 8].try_into().unwrap())
+                            };
+                            let r = if !x.is_finite() { x } else {
+                                // FRINTx 表（qemu 实测）：bit23==bit22 → N/A/M/X，不同 → P/Z/I
+                                let t = ((i >> 23) ^ (i >> 22)) & 1;
+                                match (opcode, u, t) {
+                                    (0b100010, 0, 0) => rint_n(x),  // FRINTN(RN)
+                                    (0b100010, 0, _) => x.ceil(),   // FRINTP(+∞)
+                                    (0b100010, 1, _) => x.round(),  // FRINTA(舍入远离零)
+                                    (0b100110, 0, 0) => x.floor(),  // FRINTM(-∞)
+                                    (0b100110, 0, _) => x.trunc(),  // FRINTZ(向零)
+                                    (0b100110, 1, _) => rint_n(x),  // FRINTX / FRINTI(按 FPCR=RN)
+                                    _ => x.trunc(),
+                                }
+                            };
+                            if fe == 4 {
+                                out[k * 4..k * 4 + 4].copy_from_slice(&(r as f32).to_le_bytes());
+                            } else {
+                                out[k * 8..k * 8 + 8].copy_from_slice(&r.to_le_bytes());
+                            }
+                        }
+                    } else {
                     for k in 0..lanes {
                         let sv = match esz {
                             1 => (va[k] as i8) as i64,
@@ -2585,8 +2879,54 @@ impl Cpu {
                             }
                         }
                     }
+                    }
                 }
-                _ => panic!("unimplemented vec3 opcode={} insn={:#x}", opcode, i),
+                0b010001 | 0b010011 | 0b010111 => {
+                    // SSHL/USHL (010001)：左移 wrapping；SQSHL/UQSHL (010011)：左移饱和；
+                    // SQRSHL/UQRSHL (010111)：饱和移位，量带符号（正=左移，负=右移舍入）
+                    let maxv = match esz { 1 => 0x7Fu64, 2 => 0x7FFF, 4 => 0x7FFF_FFFF, _ => 0x7FFF_FFFF_FFFF_FFFF };
+                    let minv = match esz { 1 => 0x80u64, 2 => 0x8000, 4 => 0x8000_0000, _ => 0x8000_0000_0000_0000 };
+                    let umax = match esz { 1 => 0xFFu64, 2 => 0xFFFF, 4 => 0xFFFF_FFFF, _ => u64::MAX };
+                    for k in 0..lanes {
+                        let uv = ugn_v(&va[k * esz..], esz);
+                        let amt = if u == 0 { sgn_v(&vb[k * esz..], esz) } else { ugn_v(&vb[k * esz..], esz) as i64 };
+                        if std::env::var("VELA_DBG").is_ok() && opcode == 0b010111 { eprintln!("DBG3 esz={} k={} uv={:x} amt={} opcode={:x}", esz, k, uv, amt, opcode); }
+                        let sat_u = |v: u128| -> u64 { if v > umax as u128 { umax } else { v as u64 } };
+                        let smin = match esz { 1 => -128i128, 2 => -32768, 4 => -2147483648, _ => -9223372036854775808 };
+                        let sat_s = |v: i128| -> u64 { if v > maxv as i128 { maxv } else if v < smin { minv } else { v as u64 } };
+                        let v = if u == 0 {
+                            let sv = sgn_v(&va[k * esz..], esz) as i128;
+                            if sv == 0 { 0 }
+                            else if amt >= (esz * 8) as i64 { if opcode == 0b010001 { 0 } else if sv < 0 { minv } else { maxv } }
+                            else if amt >= 0 {
+                                if opcode == 0b010001 { if amt >= 128 { 0 } else { ((sv as i128) << amt) as i64 as u64 } } else { sat_s(sv << amt) }
+                            } else {
+                                let sh = (-amt) as u32;
+                                if sh >= (esz * 8) as u32 { if sv < 0 { minv } else { 0 } }
+                                else if sh == 0 { sv as u64 }
+                                else {
+                                    let t = 1i128 << (sh - 1);
+                                    let s = sv + t;
+                                    if opcode == 0b010001 { (s >> sh) as i64 as u64 } else { sat_s(s >> sh) }
+                                }
+                            }
+                        } else {
+                            if uv == 0 { 0 }
+                            else if amt >= (esz * 8) as i64 { if opcode == 0b010001 { 0 } else { umax } }
+                            else if amt >= 0 {
+                                if opcode == 0b010001 { if amt >= 128 { 0 } else { ((uv as u128) << amt) as u64 } } else { sat_u((uv as u128) << amt) }
+                            } else {
+                                let sh = (-amt) as u32;
+                                if sh >= (esz * 8) as u32 { 0 }
+                                else if sh == 0 { uv }
+                                else { sat_u(((uv as u128 + (1u128 << (sh - 1))) >> sh)) }
+                            }
+                        };
+                        out[k * esz..k * esz + esz].copy_from_slice(&v.to_le_bytes()[..esz]);
+                        if std::env::var("VELA_DBG").is_ok() && opcode == 0b010111 { eprintln!("DBG4 k={} v={:x} u={} sv={:x} amt={}", k, v, u, { if u == 0 { sgn_v(&va[k * esz..], esz) as u64 as u128 } else { ugn_v(&va[k * esz..], esz) as u128 } }, amt); }
+                    }
+                }
+                                _ => panic!("unimplemented vec3 opcode={} insn={:#x}", opcode, i),
             }
             self.q[rd as usize][0] = u64::from_le_bytes(out[0..8].try_into().unwrap());
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
