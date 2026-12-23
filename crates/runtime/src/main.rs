@@ -18,6 +18,13 @@ fn install_syscall(p: &vela_kernel::Process, cpu: &mut vela_cpu::Cpu) {
     }));
 }
 
+fn install_fault(p: &vela_kernel::Process, cpu: &mut vela_cpu::Cpu) {
+    let ptr = p as *const vela_kernel::Process as *mut vela_kernel::Process;
+    cpu.fault_cb = Some(Box::new(move |c: &mut vela_cpu::Cpu, addr: u64| {
+        unsafe { (*ptr).on_cpu_fault(c, addr) }
+    }));
+}
+
 fn snap_cpu(s: &vela_kernel::ForkSnap) -> vela_cpu::Cpu {
     let mut c = vela_cpu::Cpu::new(s.pc, s.sp);
     c.x = s.x;
@@ -39,10 +46,18 @@ fn main() {
     let root = std::env::var("VELA_ROOTFS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/"));
-    let proc = vela_kernel::Process::spawn_root(&elf, &guest_argv, &[], &root);
+    let mut guest_env: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k != "_" && !k.starts_with("VELA_") && !k.starts_with("LD_") && k != "LD_PRELOAD")
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect();
+    if let Ok(e) = std::env::var("VELA_ENV") {
+        for kv in e.split(';') { if !kv.is_empty() { guest_env.push(kv.to_string()); } }
+    }
+    let proc = vela_kernel::Process::spawn_root(&elf, &guest_argv, &guest_env, &root);
     let bp = Box::new(proc);
     let mut cpu = vela_cpu::Cpu::new(bp.entry, bp.stack_top);
     install_syscall(&bp, &mut cpu);
+    install_fault(&bp, &mut cpu);
     let mut tasks = vec![Task { proc: bp, cpus: vec![cpu] }];
     let mut root_exit: i64 = -1;
 
@@ -92,6 +107,7 @@ fn main() {
                 let mut c = snap_cpu(&sp.snap);
                 c.tid = sp.tid;
                 install_syscall(&t.proc, &mut c);
+                install_fault(&t.proc, &mut c);
                 t.cpus.push(c);
             }
             let pend_f = std::mem::take(&mut t.proc.fork_pending);
@@ -100,6 +116,7 @@ fn main() {
                 let bp = Box::new(cp); // 先 Box 固定地址，再装闭包，防移动悬垂
                 let mut c = snap_cpu(&snap);
                 install_syscall(&bp, &mut c);
+            install_fault(&bp, &mut c);
                 new_tasks.push(Task { proc: bp, cpus: vec![c] });
             }
         }

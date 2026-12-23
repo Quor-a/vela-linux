@@ -59,6 +59,8 @@ const SYS_CLONE: u64 = 220;
 const SYS_WAIT4: u64 = 260;
 const SYS_CLONE3: u64 = 435;
 const SYS_EXECVE: u64 = 221;
+const SYS_PREAD64: u64 = 67;
+const SYS_SENDFILE: u64 = 71;
 const SYS_PRCTL: u64 = 167;
 const SYS_PRLIMIT64: u64 = 261;
 const SYS_GETRANDOM: u64 = 278;
@@ -94,6 +96,7 @@ extern "C" {
     fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn pipe(fds: *mut i32) -> i32;
     fn __errno_location() -> *mut i32;
+    fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
 }
 
 /// 宿主 struct stat（x86_64 布局，144 字节）→ guest aarch64 布局（128 字节）。
@@ -126,12 +129,81 @@ fn stat_host_to_guest(h: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub struct Memory {
     pages: std::collections::HashMap<u64, Box<[u8; PAGE as usize]>>,
+    /// 页保护注册表：页号 -> P/R=1 W=2 X=4（缺失 = 未映射）
+    prot: std::collections::HashMap<u64, u8>,
+    /// 待取走的访存故障地址
+    fault: std::cell::Cell<Option<u64>>,
+    /// 栈顶（栈窗口内自动按 rw 缺页增长）
+    pub stack_top: u64,
 }
 
 impl Memory {
     pub fn new(_base: u64, _size: u64) -> Self {
-        Memory { pages: std::collections::HashMap::new() }
+        Memory { pages: std::collections::HashMap::new(), prot: std::collections::HashMap::new(), fault: std::cell::Cell::new(None), stack_top: 0 }
     }
+    /// 注册一段映射（内容不变；新页为全零）
+    pub fn map(&mut self, addr: u64, len: u64, prot: u8) {
+        let start = addr & !(PAGE - 1);
+        let end = (addr + len + PAGE - 1) & !(PAGE - 1);
+        let mut i = start;
+        while i < end { self.prot.insert(i / PAGE, prot); i += PAGE; }
+    }
+    pub fn unmap(&mut self, addr: u64, len: u64) {
+        let start = addr & !(PAGE - 1);
+        let end = (addr + len + PAGE - 1) & !(PAGE - 1);
+        let mut i = start;
+        while i < end { let idx = i / PAGE; self.prot.remove(&idx); self.pages.remove(&idx); i += PAGE; }
+    }
+    pub fn mprotect(&mut self, addr: u64, len: u64, prot: u8) {
+        let start = addr & !(PAGE - 1);
+        let end = (addr + len + PAGE - 1) & !(PAGE - 1);
+        let mut i = start;
+        while i < end { if let Some(p) = self.prot.get_mut(&(i / PAGE)) { *p = prot; } i += PAGE; }
+    }
+    /// 访问合法性检查：返回故障地址或 None。栈窗口（stack_top 下 8MB）自动按 rw。
+    fn check(&self, addr: u64, len: usize, write: bool) -> Option<u64> {
+        if len == 0 { return None; }
+        let mut i = addr & !(PAGE - 1);
+        let end = addr + len as u64 - 1;
+        let stack_lo = self.stack_top.saturating_sub(8 << 20);
+        while i <= end {
+            let idx = i / PAGE;
+            let p = match self.prot.get(&idx) {
+                Some(p) => *p,
+                None => {
+                    // 栈自动增长窗口
+                    if self.stack_top != 0 && i >= (stack_lo & !(PAGE - 1)) && i < self.stack_top {
+                        i += PAGE; continue;
+                    }
+                    return Some(i);
+                }
+            };
+            if p == 0 || (write && p & 2 == 0) || (!write && p & 1 == 0) {
+                return Some(i);
+            }
+            i += PAGE;
+        }
+        None
+    }
+    /// 内核权威写：绕过权限检查（加载器/mmap 预读写代码段等）
+    pub fn write_raw(&mut self, addr: u64, buf: &[u8]) {
+        if std::env::var("VELA_SYSTRACE").is_ok() {
+            std::eprintln!("[wraw] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let a = addr + done as u64;
+            let in_page = (a & (PAGE - 1)) as usize;
+            let n = ((PAGE as usize) - in_page).min(buf.len() - done);
+            let idx = a / PAGE;
+            let pg = self.page_mut(idx);
+            pg[in_page..in_page + n].copy_from_slice(&buf[done..done + n]);
+            done += n;
+        }
+    }
+    /// CPU 侧取故障
+    pub fn take_fault(&mut self) -> Option<u64> { self.fault.replace(None) }
+
     fn page_mut(&mut self, idx: u64) -> &mut [u8; PAGE as usize] {
         self.pages.entry(idx).or_insert_with(|| Box::new([0u8; PAGE as usize]))
     }
@@ -140,6 +212,7 @@ impl Memory {
     }
     /// 跨页安全读
     pub fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
+        if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
         let mut out = vec![0u8; len];
         let mut done = 0usize;
         while done < len {
@@ -168,6 +241,7 @@ if let Some(w) = &watch {
         std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?}", addr, buf.len(), &buf[..buf.len().min(16)]);
     }
 }
+        if let Some(a) = self.check(addr, buf.len(), true) { self.fault.set(Some(a)); return; }
         let mut done = 0usize;
         while done < buf.len() {
             let a = addr + done as u64;
@@ -194,6 +268,7 @@ if let Some(w) = &watch {
 }
 
 impl GuestMem for Memory {
+    fn take_fault(&mut self) -> Option<u64> { Memory::take_fault(self) }
     fn read(&self, addr: u64, buf: &mut [u8]) {
         let got = self.read_bytes(addr, buf.len());
         buf.copy_from_slice(&got);
@@ -244,7 +319,17 @@ pub fn load_elf(mem: &mut Memory, elf: &[u8], force_base: Option<u64>) -> (u64, 
         if p_type == 1 {
             // PT_LOAD
             let dst = load_base + p_vaddr;
-            mem.write_bytes(dst, &elf[p_offset as usize..(p_offset + p_filesz) as usize]);
+            let pf = rd32(ph + 4); // p_flags: X=1 W=2 R=4
+            let pr = (if pf & 4 != 0 {1u8} else {0}) | (if pf & 2 != 0 {2u8} else {0}) | (if pf & 1 != 0 {4u8} else {0});
+            if std::env::var("VELA_SYSTRACE").is_ok() {
+                std::eprintln!("[load] seg base={:#x} dst={:#x} off={:#x} filesz={:#x} memsz={:#x} prot={:#x}", load_base, dst, p_offset, p_filesz, p_memsz, pr);
+            }
+            mem.map(dst, p_memsz, pr);
+            mem.write_raw(dst, &elf[p_offset as usize..(p_offset + p_filesz) as usize]);
+            if std::env::var("VELA_SYSTRACE").is_ok() {
+                let back = mem.read_bytes(dst + 0x870, 8);
+                std::eprintln!("[load] verify dst+870={:02x?}", &back[..8]);
+            }
             max_end = max_end.max(dst + p_memsz);
             if phdr_vaddr == 0 && rd32(ph + 4) == 0x6474e550 { /* PT_GNU_EH_FRAME, skip */ }
             if phdr_vaddr == 0 && i == 0 && p_offset == 0 {
@@ -355,6 +440,8 @@ impl Process {
 
         // 构造栈：argv/envp/auxv
         let mut top = STACK_TOP;
+        mem.stack_top = STACK_TOP;
+        mem.map(STACK_TOP - (4 << 20), 4 << 20, 3); // 初始栈 4MB rw（窗口内自动增长）
         let put = |mem: &mut Memory, v: &str, top: &mut u64| {
             let b = v.as_bytes();
             *top -= (b.len() + 1) as u64;
@@ -479,11 +566,11 @@ impl Process {
         cpu.x[30] = if restorer != 0 {
             restorer
         } else {
-            const TRAMP: u64 = 0x4000_0000; // 专用蹦床页（guest 保留 VA）
+            // 专用蹦床页：独立保留 VA，避开 PIE 加载基址 0x40000000 与 INTERP_BASE 0x3f000000
+            const TRAMP: u64 = 0x3000_0000;
             const CODE: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4]; // movz x8,#139; svc 0
-            if self.mem.read_bytes(TRAMP, 8) != CODE {
-                self.mem.write_bytes(TRAMP, &CODE);
-            }
+            self.mem.map(TRAMP, 4096, 5); // R+X
+            self.mem.write_raw(TRAMP, &CODE);
             TRAMP
         };
         cpu.pc = handler;
@@ -503,15 +590,65 @@ impl Process {
     }
 
     /// guest 路径 → 宿主路径（rootfs 重定向；相对路径锚定 rootfs）。
+    /// aarch64 与 x86-64 宿主的 O_* 位不同，翻译后才能传给宿主 open
+    fn host_flags(f: u64) -> u32 {
+        // aarch64: O_DIRECTORY=0x4000 O_NOFOLLOW=0x8000 O_DIRECT=0x10000
+        // x86-64:  O_DIRECT=0x4000 O_DIRECTORY=0x10000 O_NOFOLLOW=0x20000
+        let mut h = f & !(0x4000 | 0x8000 | 0x10000);
+        if f & 0x4000 != 0 { h |= 0x10000; }        // O_DIRECTORY
+        if f & 0x8000 != 0 { h |= 0x20000; }        // O_NOFOLLOW
+        if f & 0x10000 != 0 { h |= 0x4000; }        // O_DIRECT
+        h as u32
+    }
     fn host_path(&self, guest: &str) -> String {
-        if guest.starts_with('/') {
+        let mut p = if guest.starts_with('/') {
             format!("{}{}", self.root.display(), guest)
         } else {
             format!("{}/{}", self.root.display(), guest)
+        };
+        // rootfs 内解析符号链接；绝对链接目标重新加 rootfs 前缀，防止逃逸到宿主
+        for _ in 0..16 {
+            let md = match std::fs::symlink_metadata(&p) { Ok(m) => m, Err(_) => break };
+            if !md.file_type().is_symlink() { break; }
+            let t = match std::fs::read_link(&p) { Ok(t) => t, Err(_) => break };
+            let t = t.to_string_lossy().into_owned();
+            p = if t.starts_with('/') {
+                format!("{}{}", self.root.display(), t)
+            } else {
+                let dir = std::path::Path::new(&p).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                dir.join(&t).to_string_lossy().into_owned()
+            };
         }
+        p
     }
 
     /// 处理一条 svc 系统调用。返回值写 x0；exit 系设置 cpu.exit_code。
+    /// CPU 访存故障 → SIGSEGV（有 handler 则投递，否则终止）
+    pub fn on_cpu_fault(&mut self, cpu: &mut vela_cpu::Cpu, addr: u64) {
+        if std::env::var("VELA_SYSTRACE").is_ok() {
+            std::eprintln!("[sigsegv] pid={} addr={:#x} pc={:#x}", self.pid, addr, cpu.pc);
+        }
+        let h = self.sigactions[11];
+        if h != 0 {
+            let r = self.restorers[11];
+            self.deliver_signal(cpu, 11, h, r, cpu.pc);
+        } else {
+            if let Ok(spec) = std::env::var("VELA_DUMP") {
+                // VELA_DUMP=addr:len
+                let mut it = spec.split(':');
+                let a = u64::from_str_radix(it.next().unwrap().trim_start_matches("0x"), 16).unwrap_or(0);
+                let n = it.next().and_then(|v| usize::from_str_radix(v, 10).ok()).unwrap_or(256);
+                let d = self.mem.read_bytes(a, n);
+                for i in (0..n).step_by(16) {
+                    std::eprint!("{:08x}:", a + i as u64);
+                    for j in 0..16 { std::eprint!(" {:02x}", d[i + j]); }
+                    std::eprintln!();
+                }
+            }
+            cpu.exit_code = Some(139); // 无处理器：默认终止
+        }
+    }
+
     pub fn syscall(&mut self, cpu: &mut vela_cpu::Cpu) -> i64 {
         // 投递别的进程发来的信号（kill/SIGCHLD）：每次 syscall 边界轮询。
         // rt_sigreturn 期间不投：嵌套帧会覆盖待恢复的 ucontext。
@@ -744,9 +881,12 @@ impl Process {
                 let hpath = self.host_path(&path);
                 let mut cpath = hpath.into_bytes();
                 cpath.push(0);
-                let r = unsafe { open(cpath.as_ptr().cast(), a(2) as i32, a(3) as u32) };
+                let r = unsafe { open(cpath.as_ptr().cast(), Self::host_flags(a(2)) as i32, a(3) as u32) };
                 if r >= 0 {
                     self.fds.insert(r, 1);
+                }
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    std::eprintln!("[ret] openat {}={}", path, r);
                 }
                 r as i64
             }
@@ -766,26 +906,57 @@ impl Process {
                 }
             }
             SYS_LSEEK => unsafe { lseek(a(0) as i32, a(1) as i64, a(2) as i32) },
+            SYS_PREAD64 => {
+                let len = a(2) as usize;
+                let mut buf = vec![0u8; len];
+                let n = unsafe { pread(a(0) as i32, buf.as_mut_ptr(), len, a(3) as i64) };
+                if n > 0 {
+                    self.mem.write_bytes(a(1), &buf[..n as usize]);
+                }
+                n as i64
+            }
             SYS_BRK => {
                 let req = a(0);
                 if req != 0 {
+                    let old = self.brk & !(PAGE - 1);
+                    if req > self.brk {
+                        self.mem.map(old, (req & !(PAGE - 1)) - old + PAGE, 3);
+                    }
                     // Linux 语义：成功返回新断点（可小于当前，即收缩）
                     self.brk = req;
                 }
                 self.brk as i64
             }
             SYS_MMAP => {
-                // 简化：忽略 addr 提示，从 mmap_top 向下分配
+                // aarch64: (addr, len, prot, flags, fd, off)
+                let flags = a(3);
                 let len = (a(1) + PAGE - 1) & !(PAGE - 1);
-                self.mmap_top -= len;
-                let ret = self.mmap_top;
-                if a(4) & 0x20 != 0 {
-                    // MAP_ANONYMOUS：页已清零
+                let gprot = ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8);
+                let ret = if flags & 0x10 != 0 && a(0) != 0 {
+                    let fixed = a(0) & !(PAGE - 1);
+                    self.mem.unmap(fixed, len); // MAP_FIXED 先拆旧映射（新映射内容 = 文件数据/零）
+                    fixed
+                } else {
+                    self.mmap_top -= len;
+                    self.mmap_top
+                };
+                self.mem.map(ret, len, gprot);
+                if flags & 0x20 == 0 && a(4) != 0 && a(4) != 0xffffffffffffffff {
+                    // fd-backed：pread 进映射（缺页尾自动保持零）
+                    let mut buf = vec![0u8; a(1) as usize];
+                    let n = unsafe { pread(a(4) as i32, buf.as_mut_ptr(), buf.len(), a(5) as i64) };
+                    if n > 0 {
+                        self.mem.write_raw(ret, &buf[..n as usize]);
+                    }
+                }
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    std::eprintln!("[ret] mmap addr={:#x} len={:#x} fixed={} -> {:#x} fd={}", a(0), a(1), flags & 0x10 != 0, ret, a(4) as u32);
                 }
                 ret as i64
             }
-            SYS_MUNMAP => 0,
-            SYS_MPROTECT | SYS_MADVISE => 0,
+            SYS_MUNMAP => { self.mem.unmap(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1)); 0 }
+            SYS_MPROTECT => { self.mem.mprotect(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1), ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8)); 0 }
+            SYS_MADVISE => 0,
             SYS_UNAME => {
                 let s = b"Linux\0";
                 // struct utsname: 6 个 65 字节字段
@@ -862,6 +1033,28 @@ impl Process {
             }
             SYS_GETPID => self.pid as i64,
             SYS_GETTID => if cpu.tid != 0 { cpu.tid as i64 } else { self.pid as i64 },
+            SYS_SENDFILE => {
+                // sendfile(out=a0, in=a1, offset*=a2, count=a3)：pread + write 到宿主 fd
+                let out = a(0) as i32;
+                let inp = a(1) as i32;
+                let mut off: i64 = if a(2) != 0 {
+                    let b = self.mem.read_bytes(a(2), 8);
+                    i64::from_le_bytes(b.try_into().unwrap())
+                } else {
+                    -1
+                };
+                let count = a(3) as usize;
+                let mut buf = vec![0u8; count];
+                let n = unsafe { pread(inp, buf.as_mut_ptr(), count, off) };
+                if n <= 0 { return n as i64; }
+                let w = unsafe { write(out, buf.as_ptr(), n as usize) } as i64;
+                if w < 0 { return w; }
+                if a(2) != 0 {
+                    off += w;
+                    self.mem.write_bytes(a(2), &off.to_le_bytes());
+                }
+                w
+            }
             SYS_EXECVE => {
                 // 读 path / argv / envp（guest 内存里的指针数组，NULL 结尾）
                 let path = self.mem.read_cstr(a(0));
@@ -971,9 +1164,16 @@ impl Process {
                 r as i64
             }
             SYS_STATX => ENOSYS, // glibc/musl 收到 ENOSYS 会回退到 fstat/stat
-            SYS_GETDENTS64 => unsafe {
-                syscall(HOST_GETDENTS64, a(0) as i64, a(1) as i64, a(2) as i64) as i64
-            },
+            SYS_GETDENTS64 => {
+                // 不能把 guest 地址直接当宿主指针；先读进宿主缓冲再拷回 guest
+                let len = (a(2) as usize).min(1 << 20);
+                let mut buf = vec![0u8; len];
+                let r = unsafe { syscall(HOST_GETDENTS64, a(0) as i64, buf.as_mut_ptr() as i64, len as i64) } as i64;
+                if r > 0 {
+                    self.mem.write_bytes(a(1), &buf[..r as usize]);
+                }
+                r
+            }
             SYS_READV => {
                 let fd = a(0) as i32;
                 let mut total = 0i64;

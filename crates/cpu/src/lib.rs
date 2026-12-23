@@ -7,6 +7,8 @@
 pub trait GuestMem {
     fn read(&self, addr: u64, buf: &mut [u8]);
     fn write(&mut self, addr: u64, buf: &[u8]);
+    /// 取走未映射/越权访问的故障地址（None=无故障）
+    fn take_fault(&mut self) -> Option<u64> { None }
 }
 
 impl GuestMem for Vec<u8> {
@@ -39,6 +41,8 @@ pub struct Cpu {
     pub v: bool,
     /// 宿主传入的 syscall 处理器：svc #0 时回调（返回值写入 x0）。
     pub syscall: Option<Box<dyn FnMut(&mut Cpu, u64) -> i64>>,
+    /// 宿主传入的访存故障处理器：SIGSEGV 投递
+    pub fault_cb: Option<Box<dyn FnMut(&mut Cpu, u64)>>,
     /// 退出码（kernel 通过 syscall 处理器设置）
     pub exit_code: Option<i64>,
     pub blocked: bool,
@@ -60,6 +64,7 @@ impl Cpu {
             c: false,
             v: false,
             syscall: None,
+            fault_cb: None,
             exit_code: None,
             blocked: false,
             tid: 0,
@@ -127,8 +132,8 @@ impl Cpu {
             let i = u32::from_le_bytes(insn);
             if trace {
                 eprintln!(
-                "pc={:#x} insn={:#010x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} sp={:#x} lr={:#x} t19={:#x} t20={:#x} t25={:#x} t26={:#x} t27={:#x} t28={:#x} f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
-                self.pc, i, self.x[0], self.x[1], self.x[2], self.x[8], self.sp, self.x[30], self.x[19], self.x[20], self.x[25], self.x[26], self.x[27], self.x[28],
+                "pc={:#x} insn={:#010x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} sp={:#x} lr={:#x} t19={:#x} t20={:#x} t25={:#x} t26={:#x} t27={:#x} t22={:#x} t23={:#x} t24={:#x} t28={:#x} f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
+                self.pc, i, self.x[0], self.x[1], self.x[2], self.x[8], self.sp, self.x[30], self.x[19], self.x[20], self.x[25], self.x[26], self.x[27], self.x[22], self.x[23], self.x[24], self.x[28],
                 self.n as u8,
                 self.z as u8,
                 self.c as u8,
@@ -138,6 +143,16 @@ impl Cpu {
             }
             let pc0 = self.pc;
             self.step(i, mem);
+            if let Some(addr) = mem.take_fault() {
+                if let Some(mut cb) = self.fault_cb.take() {
+                    cb(self, addr); // 信号框已改写 pc（或终止）
+                    self.fault_cb = Some(cb);
+                    if let Some(code) = self.exit_code { return code; }
+                    continue;
+                } else {
+                    return 139; // 无处理器：SIGSEGV 默认终止
+                }
+            }
             if self.blocked {
                 // 让出：pc 停在 svc 上，恢复后重试本 syscall
                 self.blocked = false;
@@ -799,7 +814,7 @@ impl Cpu {
             let opc_pair = (i >> 30) & 0x3;
             let v_field = (i >> 26) & 1; // V=1 → 128 位 Q pair
             let is_vec = v_field == 1;
-            let scale = if is_vec { 4 } else { match opc_pair { 0b10 | 0b11 => 3, _ => 2 } };
+            let scale = if is_vec { match opc_pair { 0b10 => 4, 0b01 => 3, _ => 2 } } else { match opc_pair { 0b10 | 0b11 => 3, _ => 2 } };
             let bytes = 1usize << scale;
             let disp = sign_extend(imm7, 7) << scale;
             // 寻址模式在 bits 25-23：010 = signed offset, 011 = pre, 001 = post, 000 = LDNP/STNP
@@ -839,10 +854,12 @@ impl Cpu {
                 if is_vec {
                     let mut b1 = self.q[rt as usize][0].to_le_bytes().to_vec();
                     b1.extend(self.q[rt as usize][1].to_le_bytes());
+                    b1.truncate(bytes);
                     let mut b2 = self.q[rt2 as usize][0].to_le_bytes().to_vec();
                     b2.extend(self.q[rt2 as usize][1].to_le_bytes());
+                    b2.truncate(bytes);
                     mem.write(addr, &b1);
-                    mem.write(addr + 16, &b2);
+                    mem.write(addr + bytes as u64, &b2);
                 } else {
                     let v1 = if sf == 1 { self.r(rt) } else { self.r32(rt) as u64 };
                     let v2 = if sf == 1 { self.r(rt2) } else { self.r32(rt2) as u64 };
@@ -2933,31 +2950,35 @@ impl Cpu {
             self.q[rd as usize][0] = u64::from_le_bytes(out[0..8].try_into().unwrap());
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
-        else if i & 0xFFE0_FC00 == 0xDAC0_0000 || i & 0xFFE0_FC00 == 0xDAC0_1000 || i & 0xFFE0_FC00 == 0xDAC0_0C00 {
+        else if i & 0x7F80_0000 == 0x5A80_0000 {
+            // one-source：RBIT/REV16/REV32/REV/CLZ/CTZ（sf=0/1）
             let sf = i >> 31 & 1;
             let rn = (i >> 5) & 0x1F;
             let rd = i & 0x1F;
+            let a = self.r(rn);
             let op = (i >> 10) & 0x3F;
-            let a = if sf == 1 { self.r(rn) } else { self.r32(rn) as u64 };
-            let size = if sf == 1 { 64 } else { 32 };
             let v = match op {
                 0b000000 => if sf == 1 { a.reverse_bits() } else { (a as u32).reverse_bits() as u64 },
-                0b000011 => {
-                    // REV x（sf=1）/ CLS（sf=0）等：按汇编器实测 0xdac00c84=rev x
+                0b000001 => {
+                    // REV16：每 2 字节 lane 内字节互换
                     if sf == 1 {
-                        a.swap_bytes()
+                        ((a & 0x00FF00FF00FF00FF) << 8) | ((a >> 8) & 0x00FF00FF00FF00FF)
                     } else {
-                        // CLS: 前导符号位个数
-                        let sb = (a >> 31) & 1;
-                        let x = if sb == 1 { !a | 1u64 << 32 } else { a | 1u64 << 32 };
-                        (x.leading_zeros() - 1) as u64
+                        let x = a as u32;
+                        (((x & 0x00FF00FF) << 8) | ((x >> 8) & 0x00FF00FF)) as u64
                     }
                 }
-                0b000100 => {
-                    // CLZ
-                    let x = if sf == 1 { a } else { a | 1u64 << 32 };
-                    x.leading_zeros() as u64
+                0b000010 => {
+                    // REV32（仅 64 位寄存器）
+                    if sf == 1 {
+                        ((a & 0x0000FFFF0000FFFF) << 16) | ((a >> 16) & 0x0000FFFF0000FFFF)
+                    } else {
+                        panic!("unimplemented one-source REV32 sf=0 insn={:#x}", i)
+                    }
                 }
+                0b000011 => if sf == 1 { a.swap_bytes() } else { (a as u32).swap_bytes() as u64 },
+                0b000100 => if sf == 1 { a.leading_zeros() as u64 } else { (a as u32).leading_zeros() as u64 },
+                0b000101 => if sf == 1 { a.trailing_zeros() as u64 } else { (a as u32).trailing_zeros() as u64 },
                 _ => panic!("unimplemented one-source op={:#x} insn={:#x}", op, i),
             };
             if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as u32) }
@@ -2968,7 +2989,8 @@ impl Cpu {
             self.exit_code = Some(134);
         }
         else {
-            panic!("unimplemented instruction {:#010x} at pc={:#x}", i, pc);
+            let mut fb = [0u8; 8]; mem.read(pc, &mut fb);
+            panic!("unimplemented instruction {:#010x} at pc={:#x} (mem={:02x?})", i, pc, fb);
         }
 
         if jumped { None } else { Some(pc + 4) }
