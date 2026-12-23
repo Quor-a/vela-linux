@@ -802,7 +802,7 @@ impl Process {
                 0
             }
             SYS_SET_ROBUST_LIST => 0, // 99
-            115 => 0, // __NR_getrlimit 存根
+            115 => 0, // glibc 收尾调用，存根
             SYS_RSEQ => 0, // 293
             SYS_SET_TID_ADDRESS => 1, // tid = 1
             SYS_RT_SIGPROCMASK => 0,
