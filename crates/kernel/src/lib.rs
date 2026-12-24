@@ -1030,6 +1030,28 @@ impl Process {
                 }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    let host_view = if a(1) > 0x4000_0000_0000 { unsafe { std::slice::from_raw_parts(a(1) as *const u8, 24) } } else { &[] };
+                    if a(1) > 0x4000_0000_0000 {
+                        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+                        let p = a(1);
+                        for line in maps.lines() {
+                            let mut it = line.split_whitespace();
+                            if let Some(rge) = it.next() {
+                                let mut ab = rge.split('-');
+                                if let (Some(lo), Some(hi)) = (ab.next(), ab.next()) {
+                                    let (lo, hi) = (u64::from_str_radix(lo,16).unwrap_or(0), u64::from_str_radix(hi,16).unwrap_or(0));
+                                    if p >= lo && p < hi { std::eprintln!("[FOUND] ptr={:#x} in {}", p, line); }
+                                }
+                            }
+                        }
+                    }
+                    if a(1) > 0x4000_0000_0000 {
+                        for &(b,h,l) in &self.mem.native { std::eprintln!("[NTBL] b={:#x} h={:#x} l={:#x}", b, h, l); }
+                        let arena = self.mem.read_bytes(0x7efdff000, 128);
+                        std::eprintln!("[ARENA] {:02x?}", arena);
+                        let brkbuf = self.mem.read_bytes(0x40042000, 64);
+                        std::eprintln!("[BRKBUF] {:02x?}", brkbuf);
+                    }
                     std::eprintln!("[ret] openat ptr={:#x} raw={:02x?} flags={:#x}={} errno={} hpath={}", a(1), &self.mem.read_bytes(a(1), 16), a(2), r, e, String::from_utf8_lossy(&cpath[..cpath.len().saturating_sub(1)]));
                                     }
                 r as i64
@@ -1070,6 +1092,7 @@ impl Process {
                     // Linux 语义：成功返回新断点（可小于当前，即收缩）
                     self.brk = req;
                 }
+                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] brk req={:#x} -> {:#x}", req, self.brk); }
                 self.brk as i64
             }
             SYS_MMAP => {
