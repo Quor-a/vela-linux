@@ -118,6 +118,50 @@ fn stat_host_to_guest(h: &[u8]) -> Vec<u8> {
     b[72..120].copy_from_slice(&h[72..120]); // atime/mtime/ctime 偏移一致
     b
 }
+/// 原生直调：在宿主 addr 处 MAP_FIXED 匿名 RWX 映射（仅 arm64 宿主有意义）
+#[cfg(target_arch = "aarch64")]
+fn host_mmap_rwx(addr: u64, len: u64) {
+    const PROT_RWX: i32 = 7;
+    const MAP_FIXED_PRIVATE_ANON: i32 = 0x10 | 0x02 | 0x20;
+    let r = unsafe { libc_mmap(addr as *mut u8, len as usize, PROT_RWX, MAP_FIXED_PRIVATE_ANON, -1, 0) };
+    if r as i64 == -1 {
+        panic!("native mmap {:#x} len={:#x} failed", addr, len);
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn host_mmap_rwx(_addr: u64, _len: u64) {}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn libc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8 {
+    // 直接走宿主 mmap(9)
+    let ret = crate_syscall9(222, addr as u64, len as u64, prot as u64, flags as u64, fd as u64, off as u64, 0, 0);
+    ret as *mut u8
+}
+
+/// 供 runtime 原生直调：宿主 mmap(9) 指定地址
+#[cfg(target_arch = "aarch64")]
+pub fn native_mmap_syscall(addr: u64, len: u64) -> u64 {
+    const PROT_RWX: i64 = 7;
+    const MAP_FIXED_PRIVATE_ANON: i64 = 0x10 | 0x02 | 0x20;
+    let r = crate_syscall9(222, addr, len, PROT_RWX as u64, MAP_FIXED_PRIVATE_ANON as u64, (-1i64) as u64, 0, 0, 0);
+    if r < 0 { 0 } else { r as u64 }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn native_mmap_syscall(_addr: u64, _len: u64) -> u64 { 0 }
+
+#[cfg(target_arch = "aarch64")]
+fn crate_syscall9(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> i64 {
+    let ret: i64;
+    unsafe { std::arch::asm!(
+        "svc #0",
+        in("x8") n, inlateout("x0") a0 => ret,
+        in("x1") a1, in("x2") a2, in("x3") a3, in("x4") a4, in("x5") a5, in("x6") a6, in("x7") a7,
+        options(nostack)
+    ); }
+    ret
+}
+
 #[cfg(target_arch = "aarch64")]
 fn stat_host_to_guest(h: &[u8]) -> Vec<u8> {
     h[..128].to_vec()
@@ -134,16 +178,19 @@ pub struct Memory {
     fault: std::cell::Cell<Option<u64>>,
     /// 栈顶（栈窗口内自动按 rw 缺页增长）
     pub stack_top: u64,
+    /// 原生直调模式：guest VA == 宿主 VA 的映射区（guest_base, host_ptr, len），按 base 升序
+    pub native: Vec<(u64, u64, u64)>,
 }
 
 impl Memory {
     pub fn new(_base: u64, _size: u64) -> Self {
-        Memory { pages: std::collections::HashMap::new(), prot: std::collections::HashMap::new(), fault: std::cell::Cell::new(None), stack_top: 0 }
+        Memory { pages: std::collections::HashMap::new(), prot: std::collections::HashMap::new(), fault: std::cell::Cell::new(None), stack_top: 0, native: Vec::new() }
     }
     /// 注册一段映射（内容不变；新页为全零）
     pub fn map(&mut self, addr: u64, len: u64, prot: u8) {
         let start = addr & !(PAGE - 1);
         let end = (addr + len + PAGE - 1) & !(PAGE - 1);
+        self.native_ensure(start, end);
         let mut i = start;
         while i < end { self.prot.insert(i / PAGE, prot); i += PAGE; }
     }
@@ -184,10 +231,50 @@ impl Memory {
         }
         None
     }
+    // ---------- 原生直调后端（guest VA == host VA） ----------
+    /// 注册一段 guest==host 的映射区
+    pub fn attach_native(&mut self, guest_base: u64, host_ptr: u64, len: u64) {
+        self.native.push((guest_base, host_ptr, len));
+        self.native.sort_by_key(|r| r.0);
+    }
+    /// guest 地址 -> 宿主地址
+    pub fn native_xlate(&self, addr: u64) -> Option<u64> {
+        for &(b, h, l) in &self.native {
+            if addr >= b && addr < b + l { return Some(h + (addr - b)); }
+        }
+        None
+    }
+    /// 在 native 区内映射一段（宿主 mmap RWX @ 同一地址；已覆盖部分不动）
+    fn native_ensure(&mut self, start: u64, end: u64) {
+        if self.native.is_empty() { return; }
+        let mut a = start;
+        while a < end {
+            let covered = self.native.iter().any(|&(b, _h, l)| a >= b && a < b + l);
+            if !covered {
+                // 从 a 起找到连续未覆盖段
+                let mut e = a + PAGE;
+                while e < end && !self.native.iter().any(|&(b, _h, l)| e < b + l && e >= b) {
+                    e += PAGE;
+                }
+                host_mmap_rwx(a, e - a);
+                self.native.push((a, a, e - a));
+                self.native.sort_by_key(|r| r.0);
+                a = e;
+            } else { a += PAGE; }
+        }
+    }
     /// 内核权威写：绕过权限检查（加载器/mmap 预读写代码段等）
     pub fn write_raw(&mut self, addr: u64, buf: &[u8]) {
         if std::env::var("VELA_SYSTRACE").is_ok() {
             std::eprintln!("[wraw] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
+        }
+        if !self.native.is_empty() {
+            if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + buf.len() as u64 - 1)) {
+                if h1 - h0 == buf.len() as u64 - 1 {
+                    unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), h0 as *mut u8, buf.len()); }
+                    return;
+                }
+            }
         }
         let mut done = 0usize;
         while done < buf.len() {
@@ -202,6 +289,10 @@ impl Memory {
     }
     /// CPU 侧取故障
     pub fn take_fault(&mut self) -> Option<u64> { self.fault.replace(None) }
+    /// 供原生直调：拍平内存页（页地址, 内容）
+    pub fn dump_pages(&self) -> Vec<(u64, Vec<u8>)> {
+        self.pages.iter().map(|(&idx, p)| (idx * PAGE, p.to_vec())).collect()
+    }
 
     fn page_mut(&mut self, idx: u64) -> &mut [u8; PAGE as usize] {
         self.pages.entry(idx).or_insert_with(|| Box::new([0u8; PAGE as usize]))
@@ -213,6 +304,14 @@ impl Memory {
     pub fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
         if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
         let mut out = vec![0u8; len];
+        if !self.native.is_empty() {
+            if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + len as u64 - 1)) {
+                if h1 - h0 == len as u64 - 1 {
+                    unsafe { std::ptr::copy_nonoverlapping(h0 as *const u8, out.as_mut_ptr(), len); }
+                    return out;
+                }
+            }
+        }
         let mut done = 0usize;
         while done < len {
             let a = addr + done as u64;
@@ -240,6 +339,14 @@ if let Some(w) = &watch {
         std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?}", addr, buf.len(), &buf[..buf.len().min(16)]);
     }
 }
+        if !self.native.is_empty() {
+            if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + buf.len() as u64 - 1)) {
+                if h1 - h0 == buf.len() as u64 - 1 {
+                    unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), h0 as *mut u8, buf.len()); }
+                    return;
+                }
+            }
+        }
         if let Some(a) = self.check(addr, buf.len(), true) {
             if std::env::var("VELA_WMEM").is_ok() {
                 let prot = self.prot.get(&(a / PAGE)).copied();

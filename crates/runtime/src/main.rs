@@ -11,6 +11,8 @@ struct Task {
     cpus: Vec<vela_cpu::Cpu>,
 }
 
+mod native;
+
 fn install_syscall(p: &vela_kernel::Process, cpu: &mut vela_cpu::Cpu) {
     let ptr = p as *const vela_kernel::Process as *mut vela_kernel::Process;
     cpu.syscall = Some(Box::new(move |c: &mut vela_cpu::Cpu, _num| {
@@ -58,6 +60,10 @@ fn main() {
         for kv in e.split(';') { if !kv.is_empty() { guest_env.push(kv.to_string()); } }
     }
     let proc = vela_kernel::Process::spawn_root(&elf, &guest_argv, &guest_env, &root);
+    if std::env::var("VELA_NATIVE").is_ok() {
+        let rc = native::run_native(Box::new(proc));
+        std::process::exit((rc & 0xff) as i32);
+    }
     let bp = Box::new(proc);
     let mut cpu = vela_cpu::Cpu::new(bp.entry, bp.stack_top);
     install_syscall(&bp, &mut cpu);
