@@ -36,13 +36,14 @@ static void var_set(const char *k, const char *v) {
     for (int i = 0; i < g_nvars; i++)
         if (!strcmp(g_vars[i], k)) { free(g_vals[i]); g_vals[i] = strdup(v); return; }
     if (g_nvars < 256) { g_vars[g_nvars] = strdup(k); g_vals[g_nvars] = strdup(v); g_nvars++; }
+    setenv(k, v, 1);
 }
 static const char *var_get(const char *k) {
     if (!strcmp(k, "?")) { static char b[16]; snprintf(b, 16, "%d", g_status); return b; }
     if (!strcmp(k, "!")) { static char b[16]; snprintf(b, 16, "%d", g_last_bg); return b; }
     if (!strcmp(k, "$")) { static char b[16]; snprintf(b, 16, "%d", getpid()); return b; }
-    const char *e = getenv(k); if (e) return e;
     for (int i = 0; i < g_nvars; i++) if (!strcmp(g_vars[i], k)) return g_vals[i];
+    const char *e = getenv(k); if (e) return e;
     return NULL;
 }
 
@@ -194,8 +195,29 @@ static char **expand_globs(char **toks, int *ntok) {
 static int bi_pwd(char **a, int n) { printf("%s\n", g_cwd); return 0; }
 static int bi_cd(char **a, int n) {
     const char *t = n > 1 ? a[1] : var_get("HOME");
-    if (!t || chdir(t) < 0) { fprintf(stderr, "cd: %s: %s\n", t, strerror(errno)); return 1; }
-    if (!getcwd(g_cwd, MAXLINE)) g_cwd[0] = 0;
+    if (n > 1 && !strcmp(a[1], "-")) {
+        t = var_get("OLDPWD");
+        if (!t || !*t) { printf("cd: OLDPWD not set\n"); return 1; }
+        printf("%s\n", t);
+    }
+    if (!t || !*t) { fprintf(stderr, "cd: no target\n"); return 1; }
+    char old[MAXLINE]; strncpy(old, g_cwd, MAXLINE-1); old[MAXLINE-1] = 0;
+    if (chdir(t) < 0) { fprintf(stderr, "cd: %s: %s\n", t, strerror(errno)); return 1; }
+    var_set("OLDPWD", old);
+    /* 自管 cwd（不信任 getcwd：glibc 可能 fallback 宿主 procfs） */
+    char cp[MAXLINE]; strncpy(cp, t, MAXLINE-1); cp[MAXLINE-1] = 0;
+    char base[MAXLINE];
+    if (cp[0] == '/') strcpy(base, "");
+    else { strncpy(base, g_cwd, MAXLINE-1); base[MAXLINE-1]=0; }
+    char full[MAXLINE]; snprintf(full, MAXLINE, "%s%s%s", base, base[0] && base[strlen(base)-1] != '/' ? "/" : "", cp);
+    char *parts[MAXARGS]; int np = 0;
+    for (char *seg = strtok(full, "/"); seg; seg = strtok(NULL, "/")) {
+        if (!strcmp(seg, "..")) { if (np > 0) np--; }
+        else if (strcmp(seg, ".")) parts[np++] = seg;
+    }
+    char canon[MAXLINE] = "";
+    for (int i = 0; i < np; i++) { strcat(canon, "/"); strcat(canon, parts[i]); }
+    strcpy(g_cwd, canon[0] ? canon : "/");
     var_set("PWD", g_cwd); return 0;
 }
 static int bi_echo(char **a, int n) {
@@ -432,6 +454,8 @@ static char *alias_expand_word(char *w) {
     return NULL;
 }
 
+char *hist_get_last(void) { return g_nhist > 1 ? g_hist[g_nhist - 2] : NULL; }
+
 /* ---------- TAB 补全：列出 PATH 命令或目录候选 ---------- */
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char**)a, *(char**)b); }
 static void try_complete(const char *line) {
@@ -513,6 +537,12 @@ static void repl(void) {
         int len = strlen(line);
         while (len && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
         hist_add(line);
+        /* !! 历史展开 */
+        if (strcmp(line, "!!") == 0) {
+            extern char *hist_get_last(void);
+            char *last = hist_get_last();
+            if (last && *last) { printf("%s\n", last); fflush(stdout); strncpy(line, last, MAXLINE-1); line[MAXLINE-1]=0; }
+        }
         int ntok; char **toks = tokenize(line, &ntok);
         if (ntok == 0) { free(toks); continue; }
         /* 变量赋值 A=B */
@@ -540,7 +570,8 @@ static void repl(void) {
 
 int main(int argc, char **argv) {
     signal(SIGINT, SIG_IGN);
-    if (getcwd(g_cwd, MAXLINE)) var_set("PWD", g_cwd);
+    strcpy(g_cwd, "/");
+    var_set("PWD", "/");
     if (argc >= 3 && !strcmp(argv[1], "-c")) {
         int ntok; char **toks = tokenize(argv[2], &ntok);
         g_status = exec_pipeline(toks, ntok, 0);
