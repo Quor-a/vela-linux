@@ -393,15 +393,84 @@ static void hist_add(const char *l) {
     if (g_nhist < 512) g_hist[g_nhist++] = strdup(l);
 }
 
+/* ---------- TAB 补全：列出 PATH 命令或目录候选 ---------- */
+static int cmpstr(const void *a, const void *b) { return strcmp(*(char**)a, *(char**)b); }
+static void try_complete(const char *line) {
+    char buf[MAXLINE]; strncpy(buf, line, MAXLINE-1); buf[MAXLINE-1]=0;
+    /* 去掉所有 TAB 后的最后一个 token 作为前缀 */
+    char *save = NULL; char *toks[MAXARGS]; int n = 0;
+    char *p = strtok(buf, " \t\n");
+    while (p && n < MAXARGS-1) { toks[n++] = p; p = strtok(NULL, " \t\n"); }
+    const char *prefix = n > 0 ? toks[n-1] : "";
+    char **cands = NULL; int nc = 0;
+    if (strchr(prefix, '/')) {
+        /* 路径补全 */
+        char dir[MAXLINE]; const char *base;
+        const char *sl = strrchr(prefix, '/');
+        if (sl) { size_t dl = sl - prefix + 1; memcpy(dir, prefix, dl); dir[dl] = 0; base = sl + 1; }
+        else { strcpy(dir, "."); base = prefix; }
+        DIR *d = opendir(*dir ? dir : ".");
+        if (d) {
+            struct dirent *e; int cap = 16; cands = malloc(cap * sizeof(char*));
+            while ((e = readdir(d))) {
+                if (strncmp(e->d_name, base, strlen(base)) == 0) {
+                    if (nc == cap) { cap *= 2; cands = realloc(cands, cap * sizeof(char*)); }
+                    cands[nc++] = strdup(e->d_name);
+                }
+            }
+            closedir(d);
+        }
+    } else {
+        /* PATH 命令补全 */
+        int cap = 16; cands = malloc(cap * sizeof(char*));
+        const char *path = var_get("PATH");
+        if (!path || !*path) path = "/bin:/usr/bin";
+        char pcopy[MAXLINE]; strncpy(pcopy, path, MAXLINE-1); pcopy[MAXLINE-1]=0;
+        for (char *d = strtok(pcopy, ":"); d; d = strtok(NULL, ":")) {
+            DIR *dp = opendir(d);
+            if (!dp) continue;
+            struct dirent *e;
+            while ((e = readdir(dp))) {
+                if (strncmp(e->d_name, prefix, strlen(prefix)) == 0) {
+                    int dup = 0;
+                    for (int i = 0; i < nc; i++) if (!strcmp(cands[i], e->d_name)) { dup = 1; break; }
+                    if (!dup) {
+                        if (nc == cap) { cap *= 2; cands = realloc(cands, cap * sizeof(char*)); }
+                        cands[nc++] = strdup(e->d_name);
+                    }
+                }
+            }
+            closedir(dp);
+        }
+    }
+    if (nc == 0) printf("\a\n");
+    else {
+        qsort(cands, nc, sizeof(char*), cmpstr);
+        printf("\n");
+        for (int i = 0; i < nc; i++) printf("%s  ", cands[i]);
+        printf("\n");
+    }
+    fflush(stdout);
+    if (cands) { for (int i = 0; i < nc; i++) free(cands[i]); free(cands); }
+}
+
 /* ---------- 主循环 ---------- */
 static void repl(void) {
     char line[MAXLINE];
-    var_set("PS1", "vsh> ");
+    var_set("PS1", "\033[32mvsh\033[36m>\033[0m ");
     for (;;) {
         reap_jobs();
         const char *ps1 = var_get("PS1");
         fputs(ps1 ? ps1 : "vsh> ", stdout); fflush(stdout);
         if (!fgets(line, MAXLINE, stdin)) { printf("\n"); break; }
+        /* Ctrl+C (0x03)：丢弃本行 */
+        if (strchr(line, '\003')) { printf("^C\n"); fflush(stdout); continue; }
+        /* TAB 结尾：补全候选列出 */
+        {
+            size_t ll = strlen(line);
+            char *tb = strrchr(line, '\t');
+            if (tb) { try_complete(line); continue; }
+        }
         int len = strlen(line);
         while (len && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
         hist_add(line);
