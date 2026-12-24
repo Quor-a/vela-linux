@@ -89,7 +89,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.9";
+        String ver = "v0.9.10";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -202,7 +202,13 @@ public class MainActivity extends Activity {
     }
 
     private static void skipPad(InputStream in, long n) throws Exception {
-        while (n > 0) { long r = in.skip(n); if (r <= 0) break; n -= r; }
+        byte[] d = new byte[4096];
+        while (n > 0) {
+            int want = (int) Math.min(d.length, n);
+            int r = in.read(d, 0, want);
+            if (r < 0) break;
+            n -= r;
+        }
     }
 
     private void chmodR(File f) {
@@ -244,9 +250,9 @@ public class MainActivity extends Activity {
                 boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
                 kind = "ELF " + lv.length() + "B";
             }
-            s.localNote("[VelaTerminal v0.9.9 | libvela " + kind + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.10 | libvela " + kind + " | " + bootStat + "]");
         } catch (Exception e) {
-            s.localNote("[VelaTerminal v0.9.9 | libvela info err: " + e + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.10 | libvela info err: " + e + " | " + bootStat + "]");
         }
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
