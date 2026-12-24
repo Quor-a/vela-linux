@@ -1187,7 +1187,10 @@ impl Process {
                     gret = g as i64;
                 }
                 let _ = gret;
-                let ret_open = if r >= 0 { gret } else { r as i64 };
+                // 失败必须返回 -errno（guest 侧 musl 依赖返回值取 errno；透传 -1 会被当成 EPERM）
+                let ret_open = if r >= 0 { gret } else {
+                    -(std::io::Error::last_os_error().raw_os_error().unwrap_or(2) as i64)
+                };
                 // SYSTRACE 段不改动语义
                 let syson = std::env::var("VELA_SYSTRACE").is_ok();
                 if !syson {
@@ -1452,6 +1455,10 @@ impl Process {
                     Ok(b) => b,
                     Err(_) => return -2, // ENOENT
                 };
+                // 非 ELF（如文本脚本）：ENOEXEC，bash 收到后自动将其作为 shell 脚本执行
+                if elf.len() < 4 || &elf[0..4] != b"\x7fELF" {
+                    return -8;
+                }
                 // 新镜像：内存 + 栈 + auxv 全部重建（fds/sigactions 保留 = exec 语义）
                 let np = Process::spawn_root(&elf, &argv, &envp, &self.root);
                 self.mem = np.mem;
