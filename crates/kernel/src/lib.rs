@@ -10,6 +10,18 @@ use vela_cpu::GuestMem;
 
 // ---------- aarch64 syscall 号 ----------
 const SYS_GETDENTS64: u64 = 61;
+const SYS_MKDIR: u64 = 34;
+const SYS_MKDIRAT: u64 = 83;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 132;
+const SYS_FCHMODAT: u64 = 53; // aarch64 generic（x86=268）
+const SYS_UTIMENSAT: u64 = 88;
+const SYS_NANOSLEEP: u64 = 101;
+const SYS_FSYNC: u64 = 74;
+const SYS_SENDFILE: u64 = 187;
+const SYS_TIMES: u64 = 43;
+const SYS_UMASK: u64 = 166; // aarch64 generic umask=166（与 x86 poll 同号；aarch64 guest 无 poll 只有 ppoll=73）
+const SYS_PPOLL: u64 = 270;
 const SYS_GETCWD: u64 = 17;
 const SYS_CHDIR: u64 = 49;
 const SYS_IOCTL: u64 = 29;
@@ -61,7 +73,7 @@ const SYS_WAIT4: u64 = 260;
 const SYS_CLONE3: u64 = 435;
 const SYS_EXECVE: u64 = 221;
 const SYS_PREAD64: u64 = 67;
-const SYS_SENDFILE: u64 = 71;
+const SYS_SENDFILE_DUP: u64 = 71;
 const SYS_PRCTL: u64 = 167;
 const SYS_PRLIMIT64: u64 = 261;
 const SYS_GETRANDOM: u64 = 278;
@@ -82,8 +94,8 @@ const SYS_GETSOCKOPT: u64 = 209;
 const SYS_SHUTDOWN: u64 = 210;
 const SYS_SENDMSG: u64 = 211;
 const SYS_RECVMSG: u64 = 212;
-const SYS_POLL: u64 = 23;
-const SYS_PPOLL: u64 = 73;
+const SYS_POLL_DUP: u64 = 23;
+const SYS_PPOLL_DUP: u64 = 73;
 
 // errno（Linux 值的负数形式作为返回值）
 const EBADF: i64 = -9;
@@ -121,6 +133,22 @@ extern "C" {
     fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn pipe(fds: *mut i32) -> i32;
     fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+    fn mkdir(path: *const i8, mode: u32) -> i32;
+    fn chmod(path: *const i8, mode: u32) -> i32;
+    fn fchmod(fd: i32, mode: u32) -> i32;
+    fn utime(path: *const i8, times: *const u8) -> i32;
+    fn umask(m: u32) -> u32;
+    #[link_name = "utimensat"]
+    fn utimensat_host(dfd: i32, buf: *const u8, flags: u32) -> i32;
+    fn nanosleep(req: *const u8, rem: *mut u8) -> i32;
+    fn fsync(fd: i32) -> i32;
+    fn sendfile(out: i32, inp: i32, off: *mut i64, count: usize) -> isize;
+}
+
+fn want_in2() -> u16 { 0x1 }
+
+fn ns_ret(r: isize) -> i64 {
+    if r < 0 { -(unsafe { *__errno_location() } as i64) } else { r as i64 }
 }
 
 /// 宿主 struct stat（x86_64 布局，144 字节）→ guest aarch64 布局（128 字节）。
@@ -1334,6 +1362,192 @@ impl Process {
                 0
             }
             SYS_MADVISE => 0,
+            SYS_MKDIR => {
+                // aarch64 generic ABI：34 = mkdirat(dirfd, path, mode)
+                let dfd = a(0) as i32;
+                if dfd == -100 /* AT_FDCWD */ {
+                    let p = self.host_path(&self.mem.read_cstr(a(1)));
+                    let mut c = p.into_bytes(); c.push(0);
+                    ns_ret(unsafe { mkdir(c.as_ptr().cast(), a(2) as u32) } as isize)
+                } else {
+                    // 相对 dirfd：临时换目录处理（VFS 简化）
+                    let path = self.mem.read_cstr(a(1));
+                    let full = self.host_path(&path);
+                    let mut c = full.into_bytes(); c.push(0);
+                    ns_ret(unsafe { mkdir(c.as_ptr().cast(), a(2) as u32) } as isize)
+                }
+            }
+            SYS_MKDIRAT => {
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let mut c = p.into_bytes(); c.push(0);
+                ns_ret(unsafe { mkdir(c.as_ptr().cast(), a(2) as u32) } as isize)
+            }
+            SYS_CHMOD => {
+                let p = self.host_path(&self.mem.read_cstr(a(0)));
+                let mut c = p.into_bytes(); c.push(0);
+                ns_ret(unsafe { chmod(c.as_ptr().cast(), a(1) as u32) } as isize)
+            }
+            SYS_FCHMOD => ns_ret(unsafe { fchmod(a(0) as i32, a(1) as u32) } as isize),
+            SYS_FCHMODAT => {
+                // aarch64 generic 53 = fchmodat(dirfd, path, mode, flags)
+                if a(1) == 0 { ns_ret(-2) }
+                else {
+                    let p = self.host_path(&self.mem.read_cstr(a(1)));
+                    let mut c = p.into_bytes(); c.push(0);
+                    let r = unsafe { chmod(c.as_ptr().cast(), a(2) as u32) };
+                    let mut rr = r as isize;
+                    if rr < 0 { rr = -(unsafe { *__errno_location() } as isize); }
+                    ns_ret(rr)
+                }
+            }
+            SYS_UTIMENSAT => {
+                // aarch64 generic：88 = utimensat(dirfd, path, timespec[2], flags)
+                // futimens(fd, ts) 也走这里：path=NULL，此时按 dirfd 直调
+                let dfd = a(0) as i32;
+                if a(1) == 0 {
+                    let ts = a(2);
+                    let read_ts = |i: u64| -> (i64, i64) {
+                        let b = self.mem.read_bytes(ts + i * 16, 16);
+                        (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()))
+                    };
+                    let (as_, an) = read_ts(0);
+                    let (ms, mn) = read_ts(1);
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                    let conv = |s: i64, n: i64, now: (u64, u32)| -> (i64, i64) {
+                        if n == 0x3FFF_FFFF { (now.0 as i64, now.1 as i64) }
+                        else if n == 0x3FFF_FFFE { (0, 0) }
+                        else { (s, n) }
+                    };
+                    let (as2, an2) = conv(as_, an, (now.as_secs(), now.subsec_nanos()));
+                    let (ms2, mn2) = conv(ms, mn, (now.as_secs(), now.subsec_nanos()));
+                    let mut buf: [u8; 32] = [0; 32];
+                    buf[0..8].copy_from_slice(&as2.to_le_bytes());
+                    buf[8..16].copy_from_slice(&an2.to_le_bytes());
+                    buf[16..24].copy_from_slice(&ms2.to_le_bytes());
+                    buf[24..32].copy_from_slice(&mn2.to_le_bytes());
+                    // guest 侧 futimens（dirfd+NULL path）：用 utimensat_at 包装（见下）
+                    let unum: std::ffi::c_long = if cfg!(target_arch = "aarch64") { 88 } else { 280 };
+                    let r = unsafe { syscall(unum, dfd as i64, 0i64, buf.as_ptr(), a(3) as i64) };
+                    let r = if r == -38 { unsafe { utimensat_host(dfd, buf.as_ptr(), a(3) as u32) } } else { r as i32 };
+                    ns_ret(r as isize)
+                } else {
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let mut c = p.into_bytes(); c.push(0);
+                let ts = a(2);
+                let read_ts = |i: u64| -> (i64, i64) {
+                    if ts == 0 { return (0, 0x3FFF_FFFF); } // times=NULL：atime/mtime 都设为现在
+                    let b = self.mem.read_bytes(ts + i * 16, 16);
+                    (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()))
+                };
+                let (as_, an) = read_ts(0);
+                let (ms, mn) = read_ts(1);
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                let conv = |s: i64, n: i64, now: (u64, u32)| -> (i64, i64) {
+                    if n == 0x3FFF_FFFF { (now.0 as i64, now.1 as i64) }      // UTIME_NOW
+                    else if n == 0x3FFF_FFFE { (0, 0) }                        // UTIME_OMIT -> 用 0
+                    else { (s, n) }
+                };
+                let (as2, an2) = conv(as_, an, (now.as_secs(), now.subsec_nanos()));
+                let (ms2, mn2) = conv(ms, mn, (now.as_secs(), now.subsec_nanos()));
+                // 宿主 utimensat 用 syscall 直调（libc utime 粒度不够）
+                let mut buf: [u8; 32] = [0; 32];
+                buf[0..8].copy_from_slice(&as2.to_le_bytes());
+                buf[8..16].copy_from_slice(&an2.to_le_bytes());
+                buf[16..24].copy_from_slice(&ms2.to_le_bytes());
+                buf[24..32].copy_from_slice(&mn2.to_le_bytes());
+                let unum: std::ffi::c_long = if cfg!(target_arch = "aarch64") { 88 } else { 280 };
+                let mut r = unsafe { syscall(unum, -100i64 /* AT_FDCWD */, c.as_ptr(), buf.as_ptr(), a(3) as i64) };
+                // qemu-aarch64 下 guest libc 的裸 syscall(280) 可能被 qemu 判为未知号 → ENOSYS；回退 libc 包装
+                if r == -38 { r = unsafe { utimensat_host(-100, buf.as_ptr(), a(3) as u32) } as i64; }
+                ns_ret(r as isize)
+                }
+            }
+            SYS_NANOSLEEP => {
+                let req = self.mem.read_bytes(a(0), 16);
+                let mut rem = [0u8; 16];
+                let r = unsafe { nanosleep(req.as_ptr(), rem.as_mut_ptr()) };
+                if r < 0 { -(unsafe { *__errno_location() } as i64) }
+                else {
+                    if a(1) != 0 { self.mem.write_bytes(a(1), &rem); }
+                    0
+                }
+            }
+            SYS_FSYNC => ns_ret(unsafe { fsync(a(0) as i32) } as isize),
+            SYS_SENDFILE => {
+                let mut off = if a(2) != 0 { self.mem.read_bytes(a(2), 8).try_into().unwrap() } else { [0u8; 8] };
+                let mut offv = i64::from_le_bytes(off);
+                let r = unsafe { sendfile(a(0) as i32, a(1) as i32, &mut offv, a(3) as usize) };
+                if r >= 0 && a(2) != 0 { self.mem.write_bytes(a(2), &offv.to_le_bytes()); }
+                ns_ret(r as isize)
+            }
+            SYS_TIMES => {
+                // struct tms 4 * i64 clock ticks（100Hz）；简化为全 0 + 返回 uptime ticks
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() * 100;
+                let z = [0u8; 32];
+                if a(0) != 0 { self.mem.write_bytes(a(0), &z); }
+                t as i64
+            }
+            SYS_UMASK => ns_ret(unsafe { umask(a(0) as u32) } as isize),
+            SYS_POLL_DUP => {
+                // poll(fds, nfds, timeout)：非阻塞探测（沙箱 fd 都视作可读就绪/写就绪）
+                let nfds = a(2) as usize;
+                if nfds == 0 { return 0; }
+                let base = a(1);
+                let mut ready: i64 = 0;
+                let want_in = 0x1u16; let want_out = 0x4u16;
+                for i in 0..nfds {
+                    let e = base + (i as u64) * 8;
+                    let b = self.mem.read_bytes(e, 8);
+                    let fd = i32::from_le_bytes(b[0..4].try_into().unwrap());
+                    let events = u16::from_le_bytes(b[4..6].try_into().unwrap());
+                    let mut revents: u16 = 0;
+                    if fd >= 0 {
+                        let h = self.fdmap.get(&fd).copied().unwrap_or(fd);
+                        let is_tty = unsafe { isatty(h) } == 1;
+                        // 沙箱限制：不真正 poll，TTY 输入有 pending 则可读，其它 fd 视为就绪
+                        let mut has_input = false;
+                        has_input = true; // 沙箱无异步输入队列：保守视为可读，避免 wget 卡死
+                        if (events & want_in) != 0 && (is_tty && has_input || !is_tty) { revents |= want_in; }
+                        if (events & want_out) != 0 { revents |= want_out; }
+                    } else { revents = 0x8; } // POLLNVAL
+                    let mut eb = [0u8; 8];
+                    eb[0..4].copy_from_slice(&fd.to_le_bytes());
+                    eb[4..6].copy_from_slice(&events.to_le_bytes());
+                    eb[6..8].copy_from_slice(&revents.to_le_bytes());
+                    self.mem.write_bytes(e, &eb);
+                    if revents != 0 { ready += 1; }
+                }
+                ready
+            }
+            SYS_PPOLL => {
+                // ppoll(fds,nfds,timeout,sigmask)：同 poll（忽略超时精度）
+                let nfds = a(1) as usize;
+                if nfds == 0 { return 0; }
+                let base = a(0);
+                let mut ready: i64 = 0;
+                for i in 0..nfds {
+                    let e = base + (i as u64) * 8;
+                    let b = self.mem.read_bytes(e, 8);
+                    let fd = i32::from_le_bytes(b[0..4].try_into().unwrap());
+                    let events = u16::from_le_bytes(b[4..6].try_into().unwrap());
+                    let mut revents: u16 = 0;
+                    if fd >= 0 {
+                        let h = self.fdmap.get(&fd).copied().unwrap_or(fd);
+                        let is_tty = unsafe { isatty(h) } == 1;
+                        let mut has_input = false;
+                        
+                        if (events & 0x1) != 0 { revents |= 0x1; }
+                        if (events & 0x4) != 0 { revents |= 0x4; }
+                    } else { revents = 0x8; }
+                    let mut eb = [0u8; 8];
+                    eb[0..4].copy_from_slice(&fd.to_le_bytes());
+                    eb[4..6].copy_from_slice(&events.to_le_bytes());
+                    eb[6..8].copy_from_slice(&revents.to_le_bytes());
+                    self.mem.write_bytes(e, &eb);
+                    if revents != 0 { ready += 1; }
+                }
+                ready
+            }
             SYS_UNAME => {
                 let s = b"Linux\0";
                 // struct utsname: 6 个 65 字节字段
@@ -1665,12 +1879,12 @@ impl Process {
                     (n + h0) as i64
                 } else { r as i64 }
             }
-            SYS_POLL | SYS_PPOLL => {
+            SYS_POLL_DUP | SYS_PPOLL => {
                 // 沙箱 poll/ppoll 不可靠：用 FIONREAD 探测 socket 可读，短睡轮询直到有就绪或超时
                 let nfds = a(1) as usize;
                 if nfds == 0 || a(0) == 0 { return 0; }
                 // timeout: POLL=a(2) ms；PPOLL=a(2) timespec {s64, n64}（-1 = 无限）
-                let mut timeout_ms = if num == SYS_POLL { a(2) as i64 } else {
+                let mut timeout_ms = if num == SYS_POLL_DUP { a(2) as i64 } else {
                     if a(2) == 0 { -1 } else {
                         let tv = self.mem.read_bytes(a(2), 16);
                         let sec = i64::from_le_bytes(tv[0..8].try_into().unwrap());

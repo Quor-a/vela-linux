@@ -404,6 +404,35 @@ impl Cpu {
                 self.w32(rd, val as u32);
             }
         }
+        // ADC/ADCS/SBC/SBCS（带进位加减）：sf op S 11010 00000 Rm Rn Rd
+        else if i & 0x1FE0_0000 == 0x1A00_0000 {
+            let sf = i >> 31 & 1;
+            let op = (i >> 30) & 1;
+            let s = (i >> 29) & 1;
+            let rm = (i >> 16) & 0x1F;
+            let rn = (i >> 5) & 0x1F;
+            let rd = i & 0x1F;
+            let cin = self.c;
+            let a = if sf == 1 { self.r(rn) } else { self.r32(rn) as u64 };
+            let b = if sf == 1 { self.r(rm) } else { self.r32(rm) as u64 };
+            if sf == 1 {
+                let (val, carry, ovf) = if op == 0 {
+                    add_with_carry(a, b, cin)
+                } else {
+                    add_with_carry(a, (!b) & u64::MAX, !cin)
+                };
+                if s == 1 { self.set_flags(val, carry, ovf); }
+                self.w(rd, val);
+            } else {
+                let (val, carry, ovf) = if op == 0 {
+                    add_with_carry32(a as u32, b as u32, cin)
+                } else {
+                    add_with_carry32(a as u32, (!(b as u32)) & u32::MAX, !cin)
+                };
+                if s == 1 { self.set_flags((val as u32) as i32 as i64 as u64, carry, ovf); }
+                self.w32(rd, val as u32);
+            }
+        }
         // 逻辑立即数（AND/ORR/EOR/ANDS）
         else if i & 0x1F00_0000 == 0x1200_0000 {
             let sf = i >> 31 & 1;
@@ -2018,6 +2047,9 @@ impl Cpu {
                     0b0111 => { let mn = |a: f64, b: f64| if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) };
                                 if ftype == 1 { wr_d(self, rd, mn(v_rn(), v_rm())) } else { wr_s(self, rd, mn(s_rn() as f64, s_rm() as f64) as f32) } }  // FMINNM
                     0b1000 => { if ftype == 1 { wr_d(self, rd, -(v_rn() * v_rm())) } else { wr_s(self, rd, -(s_rn() * s_rm())) } } // FNMUL
+                    0b1101 => { // FABD：绝对差（gcc/libm 向量化路径）
+                        if ftype == 1 { wr_d(self, rd, (v_rn() - v_rm()).abs()) } else { wr_s(self, rd, (s_rn() - s_rm()).abs()) }
+                    }
                     0b1011 => {
                         // ADDP scalar：q[rn] 低/高两半相加（此表内 0b1011 只此一种，
                         // 编码中 bits20-16 恒为 0b10001=17，勿用 Rm 判断）
@@ -2109,6 +2141,28 @@ impl Cpu {
                             let src = if sf == 1 { self.r(rn) as u64 as f32 } else { self.r32(rn) as u32 as f32 };
                             wr_s(self, rd, src);
                         }
+                    }
+                    0x1E => { // FCVTAS（就近远离零舍入转整数，glibc printf/strtod 用）
+                        if ftype == 1 {
+                            if sf == 1 { self.w(rd, v_rd() as i64 as u64) } else { self.w32(rd, v_rd() as i32 as u32) }
+                        } else {
+                            if sf == 1 { self.w(rd, s_rd() as i64 as u64) } else { self.w32(rd, s_rd() as i32 as u32) }
+                        }
+                    }
+                    0x1F => { // FCVTAU
+                        if ftype == 1 {
+                            if sf == 1 { self.w(rd, v_rd().to_bits()) } else { self.w32(rd, v_rd().to_bits() as u32) }
+                        } else {
+                            if sf == 1 { self.w(rd, s_rd() as u64) } else { self.w32(rd, s_rd() as u64 as u32) }
+                        }
+                    }
+                    0x0F => { // FCVTZS 定点变体（rmode=11, bits17-16=11, bits15-10=scale）—— glibc strtod/printf 用
+                        let scale = ((i >> 10) & 0x3F) as u32;
+                        let (m, is_d) = if ftype == 1 { (v_rd(), true) } else { (s_rd() as f64, false) };
+                        let scaled = if scale > 0 { m / (1u64 << scale) as f64 } else { m };
+                        let v = scaled as i64 as u64;
+                        if is_d { if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as i32 as u32) } }
+                        else { if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as i32 as u32) } }
                     }
                     0x18 => { // FCVTZS（默认 RNE，饱和）
                         if ftype == 1 {
