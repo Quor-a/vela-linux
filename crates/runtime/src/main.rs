@@ -70,6 +70,7 @@ fn main() {
     install_fault(&bp, &mut cpu);
     let mut tasks = vec![Task { proc: bp, cpus: vec![cpu] }];
     let mut root_exit: i64 = -1;
+    let mut spin: u32 = 0;
 
     // 协作轮转：每个进程的所有线程各跑一段；阻塞者跳过。
     // pending 在 run 之后排空：本轮 clone/fork 出的实体下一轮就能跑，
@@ -84,7 +85,9 @@ fn main() {
             let mut dead_cpus: Vec<usize> = vec![];
             let mut task_done = false;
             let n_cpus = t.cpus.len();
+            if t.proc.dead { finished.push(ti); continue; }
             for j in 0..n_cpus {
+                if t.proc.dead { break; }
                 let code = {
                     let Task { proc, cpus } = &mut *t;
                     cpus[j].run(&mut proc.mem)
@@ -137,9 +140,15 @@ fn main() {
         tasks.extend(new_tasks);
 
         if !progressed {
-            eprintln!("vela: deadlock — 所有进程/线程阻塞");
-            std::process::exit(1);
+            spin += 1;
+            // 管道等瞬时让出（EAGAIN）可能连续若干轮无进展，给足重试机会
+            if spin > 10000 {
+                eprintln!("vela: deadlock — 所有进程/线程阻塞");
+                std::process::exit(1);
+            }
+            continue;
         }
+        spin = 0;
     }
     std::process::exit(root_exit.clamp(0, 255) as i32);
 }

@@ -11,6 +11,7 @@ use vela_cpu::GuestMem;
 // ---------- aarch64 syscall 号 ----------
 const SYS_GETDENTS64: u64 = 61;
 const SYS_GETCWD: u64 = 17;
+const SYS_CHDIR: u64 = 49;
 const SYS_IOCTL: u64 = 29;
 const SYS_READLINKAT: u64 = 78;
 const SYS_NEWFSTATAT: u64 = 79;
@@ -88,6 +89,7 @@ extern "C" {
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
+    fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn isatty(fd: i32) -> i32;
     fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize;
@@ -218,7 +220,7 @@ impl Memory {
                 Some(p) => *p,
                 None => {
                     // 栈自动增长窗口
-                    if self.stack_top != 0 && i >= (stack_lo & !(PAGE - 1)) && i < self.stack_top {
+                    if self.stack_top != 0 && i >= (stack_lo & !(PAGE - 1)) && i <= self.stack_top + PAGE {
                         i += PAGE; continue;
                     }
                     return Some(i);
@@ -476,6 +478,11 @@ pub struct Process {
     sigactions: [u64; 65],
     restorers: [u64; 65], // 已跟踪 fd（0/1/2 直通）
     root: PathBuf,         // rootfs 根目录（guest / 的宿主映射）
+    cwd: String,           // guest 当前目录（rootfs 内路径）
+    /// 子进程保存的宿主 fd0/1/2 快照（退出时恢复，防重定向泄漏到父进程）
+    child_saved_fds: Option<[i32; 3]>,
+    /// 进程已退出（防再次调度）
+    pub dead: bool,
     pub pid: u64,
     children: Vec<u64>,    // 本进程的子进程 pid
     shared: std::sync::Arc<std::sync::Mutex<ProcShared>>,
@@ -553,7 +560,7 @@ impl Process {
         // 构造栈：argv/envp/auxv
         let mut top = STACK_TOP;
         mem.stack_top = STACK_TOP;
-        mem.map(STACK_TOP - (4 << 20), 4 << 20, 3); // 初始栈 4MB rw（窗口内自动增长）
+        mem.map(STACK_TOP - (4 << 20), (4 << 20) + PAGE, 3); // 初始栈 4MB+哨兵页（防栈顶越界读）
         let put = |mem: &mut Memory, v: &str, top: &mut u64| {
             let b = v.as_bytes();
             *top -= (b.len() + 1) as u64;
@@ -634,6 +641,9 @@ impl Process {
             mem,
             entry,
             stack_top: top,
+            cwd: "/".to_string(),
+            child_saved_fds: None,
+            dead: false,
             brk: (brk_start + PAGE - 1) & !(PAGE - 1),
             mmap_top: MMAP_TOP,
             fds: HashMap::new(),
@@ -712,6 +722,11 @@ impl Process {
         if f & 0x10000 != 0 { h |= 0x4000; }        // O_DIRECT
         h as u32
     }
+    fn host_path_str(&self, gaddr: u64) -> String {
+        let g = self.mem.read_cstr(gaddr);
+        self.host_path(&g)
+    }
+
     fn host_path(&self, guest: &str) -> String {
         let mut p = if guest.starts_with('/') {
             format!("{}{}", self.root.display(), guest)
@@ -783,6 +798,11 @@ impl Process {
                 }
             }
             cpu.exit_code = Some(139); // 无处理器：默认终止
+            self.dead = true;
+            if self.pid != 1 {
+                let mut s2 = self.shared.lock().unwrap();
+                s2.exits.insert(self.pid, 139);
+            }
         }
     }
 
@@ -818,14 +838,27 @@ impl Process {
             }
             match num {
             SYS_EXIT_GROUP => {
-                if std::env::var("VELA_SYSTRACE").is_ok() {
-                    for a in [0x492220u64, 0x492228, 0x48dd68] {
-                        let b = self.mem.read_bytes(a, 8);
-                        std::eprintln!("[exitdump] @{:#x} = {:#x}", a, u64::from_le_bytes(b.try_into().unwrap()));
-                    }
-                }
                 let c0 = a(0) as i64;
                 cpu.exit_code = Some(c0);
+                self.dead = true;
+                // 释放本进程持有的宿主 fd 引用（管道写端归零关闭 → 读端见 EOF）
+                for (fd, cnt) in self.fds.iter_mut() {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        let _ = self.pipes.remove(fd);
+                        unsafe { close(*fd); }
+                    }
+                }
+                self.fds.clear();
+                if let Some(sv) = self.child_saved_fds {
+                    // 子进程退出：把宿主 fd0/1/2 恢复为 fork 时的快照（撤销 dup2 重定向的泄漏）
+                    for (fd, snapfd) in sv.iter().enumerate() {
+                        if *snapfd >= 0 { unsafe { close(fd as i32); dup2(*snapfd, fd as i32); close(*snapfd); } }
+                    }
+                    if std::env::var("VELA_SYSTRACE").is_ok() {
+                        std::eprintln!("[exit] pid={} restored fds {:?}", self.pid, sv);
+                    }
+                }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[exit] pid={} code={}", self.pid, c0);
                 }
@@ -898,9 +931,13 @@ impl Process {
                         q: cpu.q, tpidr: cpu.tpidr,
                     };
                     snap.x[0] = 0; // 子进程返回 0
+                    let saved = [unsafe { fcntl(0, 0, 10) }, unsafe { fcntl(1, 0, 10) }, unsafe { fcntl(2, 0, 10) }];
                     let child = Process {
                         mem: self.mem.clone(),
                         entry: 0, stack_top: 0,
+                        cwd: self.cwd.clone(),
+                        child_saved_fds: Some(saved),
+                        dead: false,
                         brk: self.brk, mmap_top: self.mmap_top,
                         fds: self.fds.clone(),
                         pipes: self.pipes.clone(),
@@ -971,6 +1008,7 @@ impl Process {
             SYS_GETPPID => if self.pid == 1 { 0 } else { 1 },
             SYS_CLONE3 => -38,
             SYS_WRITE => {
+                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[write] fd={} len={}", a(0) as i32, a(2)); }
                 let fd = a(0) as i32;
                 let buf = self.mem.read_bytes(a(1), a(2) as usize);
                 let r = (unsafe { write(fd, buf.as_ptr(), buf.len()) }) as i64;
@@ -1065,7 +1103,8 @@ impl Process {
                 };
                 if real_close {
                     self.fds.remove(&fd);
-                    (unsafe { close(fd) }) as i64
+                    (unsafe { 
+                let _ = self.pipes.remove(&(a(0) as i32));close(fd) }) as i64
                 } else {
                     // 还有多份引用：假成功
                     0
@@ -1269,6 +1308,7 @@ impl Process {
                 // CPU 跳新入口（svc 已消费，pc 直接指向 entry；信号蹦床随镜像重建）
                 cpu.x = [0; 31];
                 cpu.q = [[0; 2]; 32];
+                cpu.tpidr = 0; // 新镜像无 TLS：残留旧指针会指向未映射页
                 cpu.pc = np.entry;
                 cpu.sp = np.stack_top;
                 cpu.exit_code = None;
@@ -1338,9 +1378,17 @@ impl Process {
             }
             SYS_DUP | SYS_DUP3 => {
                 let fd = a(0) as i32;
-                let r = unsafe { fcntl(fd, 0 /* F_DUPFD */, 0) };
+                let newfd = a(1) as i32;
+                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[dup] pid={} op={} old={} new={}", self.pid, if num==SYS_DUP3 {"dup3"} else {"dup"}, fd, newfd); }
+                let r = if num == SYS_DUP3 && newfd >= 0 {
+                    // dup3/dup2 语义：复制到指定号（先关旧的）
+                    unsafe { close(newfd); dup2(fd, newfd) }
+                } else {
+                    unsafe { fcntl(fd, 0 /* F_DUPFD */, 0) }
+                };
                 if r >= 0 {
                     self.fds.insert(r, 1);
+                    if self.pipes.contains(&fd) { self.pipes.insert(r); }
                 }
                 r as i64
             }
@@ -1451,9 +1499,33 @@ impl Process {
                     n as i64
                 }
             }
+            SYS_CHDIR => {
+                let gpath = self.mem.read_cstr(a(0));
+                let mut gc = gpath.clone();
+                if gc.starts_with('~') { /* 不支持 ~ */ }
+                let mut joined = if gc.starts_with('/') { gc.clone() } else {
+                    let base = self.cwd.trim_end_matches('/').to_string();
+                    if base.is_empty() { gc.clone() } else { format!("{}/{}", base, gc) }
+                };
+                // 规整 . 和 ..
+                let mut parts: Vec<&str> = vec![];
+                for seg in joined.split('/') {
+                    match seg {
+                        "" | "." => {},
+                        ".." => { parts.pop(); },
+                        s => parts.push(s),
+                    }
+                }
+                joined = format!("/{}", parts.join("/"));
+                let hp = self.host_path(&joined);
+                match std::fs::read_dir(&hp) {
+                    Ok(_) => { self.cwd = joined; 0 }
+                    Err(e) => { eprintln!("[chdir] {}: {}", joined, e); -e.raw_os_error().unwrap_or(2) as i64 }
+                }
+            }
             SYS_GETCWD => {
-                let s = b"/\0";
-                self.mem.write_bytes(a(0), s);
+                let s = format!("{}\0", self.cwd);
+                self.mem.write_bytes(a(0), s.as_bytes());
                 a(0) as i64
             }
             _ => {
