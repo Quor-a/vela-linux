@@ -145,6 +145,18 @@ fn main() {
             spin += 1;
             // 管道等瞬时让出（EAGAIN）可能连续若干轮无进展，给足重试机会
             if spin > 10000 {
+                // 全部阻塞：无活实体时，把阻塞的管道读视作 EOF（写端进程已死）
+                let any_alive = tasks.iter().any(|t| !t.proc.dead && t.cpus.iter().any(|c| !c.was_blocked));
+                if !any_alive {
+                    for t in tasks.iter_mut() {
+                        if t.proc.dead { continue; }
+                        for c in t.cpus.iter_mut() {
+                            if c.was_blocked { t.proc.force_eof = true; }
+                        }
+                    }
+                    spin = 0;
+                    continue;
+                }
                 eprintln!("vela: deadlock — 所有进程/线程阻塞");
                 std::process::exit(1);
             }

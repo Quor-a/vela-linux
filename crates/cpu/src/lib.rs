@@ -46,6 +46,7 @@ pub struct Cpu {
     /// 退出码（kernel 通过 syscall 处理器设置）
     pub exit_code: Option<i64>,
     pub blocked: bool,
+    pub was_blocked: bool,
     pub tid: u64, // 0 = 主线程
     /// 线程指针（TPIDR_EL0，用户态模拟）
     pub tpidr: u64,
@@ -67,6 +68,7 @@ impl Cpu {
             fault_cb: None,
             exit_code: None,
             blocked: false,
+            was_blocked: false,
             tid: 0,
             tpidr: 0,
             q: [[0; 2]; 32],
@@ -100,6 +102,7 @@ impl Cpu {
     /// 执行直到 exit 系 syscall（kernel 设置 exit_code）。
     pub fn run<M: GuestMem>(&mut self, mem: &mut M) -> i64 {
         if std::env::var("VELA_SYSTRACE").is_ok() {
+            self.was_blocked = false;
             std::eprintln!("[cpu] run start pc={:#x} x0={:#x} x30={:#x} sp={:#x} blocked={}", self.pc, self.x[0], self.x[30], self.sp, self.blocked);
         }
         let trace = std::env::var("VELA_TRACE").is_ok();
@@ -156,6 +159,7 @@ impl Cpu {
             if self.blocked {
                 // 让出：pc 停在 svc 上，恢复后重试本 syscall
                 self.blocked = false;
+                self.was_blocked = true;
                 return i64::MIN;
             }
             if self.pc == pc0 {
@@ -1255,7 +1259,7 @@ impl Cpu {
                 0b0111 => 1,
                 0b1010 => 2,
                 0b0110 => 3,
-                0b0010 => 4,
+                0b0010 | 0b0000 => 4,
                 _ => panic!("unimplemented ld/st multi opc={:#x} insn={:#x}", (i >> 12) & 0xF, i),
             };
             let bytes = if q == 1 { 16 } else { 8 };
@@ -1279,6 +1283,70 @@ impl Cpu {
             }
             if post == 1 {
                 let total = (nregs * bytes) as u64;
+                let inc = if rm == 0x1F { total } else { self.r(rm) };
+                if rn != 31 { self.set_r_or_sp(rn, base.wrapping_add(inc)); }
+            }
+        }
+        // SIMD load/store single structure（lane + replicate）：0Q001100 0L R 00000 opc S size2 Rn Rt
+        else if (i >> 24) & 0xBF == 0x0D {
+            let q = (i >> 30) & 1;
+            let is_load = (i >> 22) & 1;
+            let opc = (i >> 13) & 0x7;
+            let ss = (i >> 12) & 1;
+            let sz2 = (i >> 10) & 0x3;
+            let rm = (i >> 16) & 0x1F;
+            let rn = (i >> 5) & 0x1F;
+            let rt = i & 0x1F;
+            let replic = (opc & 0x6) == 0x6 && is_load == 1; // LD1R/LD2R/LD3R/LD4R
+            let nregs: usize = if replic {
+                (1 + (opc & 1) as usize) + ((i >> 21) & 1) as usize
+            } else {
+                1 + ((i >> 21) & 1) as usize + 2 * (opc & 1) as usize
+            };
+            let esz: usize = if replic {
+                match sz2 { 0 => 1, 1 => 2, 2 => 4, _ => 8 }
+            } else if opc & 0x4 != 0 {
+                if sz2 == 1 { 8 } else { 4 }
+            } else if opc & 0x2 != 0 { 2 } else { 1 };
+            let lidx: usize = match esz {
+                1 => (ss << 2 | sz2) as usize,
+                2 => (ss << 1 | sz2 >> 1) as usize,
+                4 => ss as usize,
+                _ => q as usize,
+            };
+            let base = self.r_or_sp(rn);
+            for k in 0..nregs {
+                let t = ((rt as usize) + k) & 0x1F;
+                let a = base + (k * esz) as u64;
+                if is_load == 1 {
+                    let b = mem_read(mem, a, esz);
+                    if replic {
+                        let mut v = [0u8; 16];
+                        let mut off = 0usize;
+                        while off < 16 { v[off..off + esz].copy_from_slice(&b[..esz]); off += esz; }
+                        self.q[t][0] = u64::from_le_bytes(v[0..8].try_into().unwrap());
+                        self.q[t][1] = u64::from_le_bytes(v[8..16].try_into().unwrap());
+                    } else {
+                        let off = lidx * esz;
+                        let cur = self.q[t];
+                        let mut v = [0u8; 16];
+                        v[0..8].copy_from_slice(&cur[0].to_le_bytes());
+                        v[8..16].copy_from_slice(&cur[1].to_le_bytes());
+                        v[off..off + esz].copy_from_slice(&b[..esz]);
+                        self.q[t][0] = u64::from_le_bytes(v[0..8].try_into().unwrap());
+                        self.q[t][1] = u64::from_le_bytes(v[8..16].try_into().unwrap());
+                    }
+                } else {
+                    let off = lidx * esz;
+                    let cur = self.q[t];
+                    let mut v = [0u8; 16];
+                    v[0..8].copy_from_slice(&cur[0].to_le_bytes());
+                    v[8..16].copy_from_slice(&cur[1].to_le_bytes());
+                    mem.write(a, &v[off..off + esz]);
+                }
+            }
+            if (i >> 23) & 1 == 1 {
+                let total = (nregs * esz) as u64;
                 let inc = if rm == 0x1F { total } else { self.r(rm) };
                 if rn != 31 { self.set_r_or_sp(rn, base.wrapping_add(inc)); }
             }

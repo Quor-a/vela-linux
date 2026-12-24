@@ -116,6 +116,8 @@ extern "C" {
     fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize;
     fn fstat(fd: i32, buf: *mut u8) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn dup(oldfd: i32) -> i32;
+    fn __errno_location() -> *mut i32;
     fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn pipe(fds: *mut i32) -> i32;
     fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
@@ -494,6 +496,9 @@ pub struct Process {
     brk: u64,
     mmap_top: u64,
     fds: HashMap<i32, u32>, // 宿主 fd -> 引用计数（fork 共享宿主 fd，归零才 close）
+    pub fdmap: HashMap<i32, i32>, // guest fd -> 宿主 fd（dup/重定向语义）
+    last_gfd: Option<i32>,
+    pub force_eof: bool,
     pub nb_fds: std::collections::HashSet<i32>,
     /// 记录按 O_NONBLOCK 创建的 socket fd（沙箱强制阻塞，kernel 模拟 EAGAIN）
     pipes: std::collections::HashSet<i32>, // O_NONBLOCK 管道（EAGAIN 时让出）
@@ -528,6 +533,7 @@ pub struct ProcShared {
     sigq: HashMap<u64, Vec<usize>>,
     /// pid -> 父 pid
     ppid: HashMap<u64, u64>,
+    host_refs: HashMap<i32, u32>,
 }
 
 /// CLONE_VM 线程的 CPU 快照（共享内存，同 Process 多 Cpu）
@@ -567,6 +573,7 @@ impl Process {
         let mut at_base = 0u64;
         let mut at_entry = entry;
         if let Some(ip) = interp {
+            if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[interp] {}", ip); }
             let host_ip = if ip.starts_with('/') {
                 format!("{}{}", root.display(), ip)
             } else {
@@ -671,11 +678,14 @@ impl Process {
             mmap_top: MMAP_TOP,
             nb_fds: std::collections::HashSet::new(),
             fds: HashMap::new(),
+            fdmap: { let mut m = HashMap::new(); for i in 0..3 { m.insert(i, i); } m },
+            last_gfd: None,
+            force_eof: false,
             pipes: std::collections::HashSet::new(),
             pid: 1,
             children: Vec::new(),
             shared: std::sync::Arc::new(std::sync::Mutex::new(ProcShared {
-                next_pid: 2, exits: HashMap::new(), sigq: HashMap::new(), ppid: HashMap::from([(1, 0)]),
+                next_pid: 2, exits: HashMap::new(), sigq: HashMap::new(), ppid: HashMap::from([(1, 0)]), host_refs: HashMap::new(),
             })),
             fork_pending: Vec::new(),
             thread_pending: Vec::new(),
@@ -855,6 +865,18 @@ impl Process {
             // SIGCHLD 无 handler = 忽略
         }
         let num = cpu.x[8];
+        // fd 参数翻译：guest fd -> 宿主 fd（fdmap 存在时生效）
+        {
+            let fd_in_a0 = matches!(num, 63|64|57|62|80|61|25|29|71|67|66|78|73|216|59|48); // 23/24 dup 除外：分支内自行查 fdmap，双重翻译会把 old 破坏
+            let fd_in_a1 = matches!(num, 56|48); // openat/faccessat dirfd
+            if fd_in_a0 {
+                if num == 57 { self.last_gfd = Some(cpu.x[0] as i32); }
+                if let Some(h) = self.fdmap.get(&(cpu.x[0] as i32)) { cpu.x[0] = *h as u64; }
+            }
+            if fd_in_a1 {
+                if let Some(h) = self.fdmap.get(&(cpu.x[0] as i32)) { cpu.x[0] = *h as u64; }
+            }
+        }
         let a = |i: usize| cpu.x[i];
         {
             if std::env::var("VELA_SYSTRACE").is_ok() {
@@ -865,15 +887,31 @@ impl Process {
                 let c0 = a(0) as i64;
                 cpu.exit_code = Some(c0);
                 self.dead = true;
-                // 释放本进程持有的宿主 fd 引用（管道写端归零关闭 → 读端见 EOF）
-                for (fd, cnt) in self.fds.iter_mut() {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        let _ = self.pipes.remove(fd);
-                        unsafe { close(*fd); }
+                // 释放本进程持有的宿主 fd 引用（全局计数归零关闭 → 管道另一端见 EOF）
+                {
+                    let mut s = self.shared.lock().unwrap();
+                    let mut hset = std::collections::HashSet::new();
+                    let hosts: Vec<i32> = self.fdmap.values().filter(|h| hset.insert(**h)).copied().collect();
+                    for fd in self.fds.keys().copied().collect::<Vec<i32>>() {
+                        let e = s.host_refs.entry(fd).and_modify(|c| { *c = c.saturating_sub(1); }).or_insert(1);
+                        if *e == 0 {
+                            s.host_refs.remove(&fd);
+                            let _ = self.pipes.remove(&fd);
+                            unsafe { close(fd); }
+                        }
+                    }
+                    for fd in hosts {
+                        if fd <= 2 && self.fdmap.get(&fd) == Some(&fd) { continue; } // std fd：宿主 std 不由 guest 关
+                        let e = s.host_refs.entry(fd).and_modify(|c| { *c = c.saturating_sub(1); }).or_insert(1);
+                        if *e == 0 {
+                            s.host_refs.remove(&fd);
+                            let _ = self.pipes.remove(&fd);
+                            unsafe { close(fd); }
+                        }
                     }
                 }
                 self.fds.clear();
+                self.fdmap.clear();
                 if let Some(sv) = self.child_saved_fds {
                     // 子进程退出：把宿主 fd0/1/2 恢复为 fork 时的快照（撤销 dup2 重定向的泄漏）
                     for (fd, snapfd) in sv.iter().enumerate() {
@@ -884,7 +922,8 @@ impl Process {
                     }
                 }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
-                    std::eprintln!("[exit] pid={} code={}", self.pid, c0);
+                    let s = self.shared.lock().unwrap();
+                    std::eprintln!("[exit] pid={} code={} host_refs={:?}", self.pid, c0, s.host_refs);
                 }
                 if self.pid != 1 {
                     let mut s = self.shared.lock().unwrap();
@@ -949,13 +988,17 @@ impl Process {
                     self.shared.lock().unwrap().ppid.insert(child_pid, self.pid);
                     // 宿主 fd 引用是全局的：fork 让父+子各持一份
                     for v in self.fds.values_mut() { *v += 1; }
+                    {
+                        let mut s = self.shared.lock().unwrap();
+                        for h in self.fdmap.values() { *s.host_refs.entry(*h).or_insert(1) += 1; }
+                    }
                     let mut snap = ForkSnap {
                         x: cpu.x, sp: cpu.sp, pc: cpu.pc + 4,
                         n: cpu.n, z: cpu.z, c: cpu.c, v: cpu.v,
                         q: cpu.q, tpidr: cpu.tpidr,
                     };
                     snap.x[0] = 0; // 子进程返回 0
-                    let saved = [unsafe { fcntl(0, 0, 10) }, unsafe { fcntl(1, 0, 10) }, unsafe { fcntl(2, 0, 10) }];
+                    let saved = [-1i32, -1, -1]; // fdmap 模式：std 重定向只发生在 fdmap 层，宿主 std fd 不动
                     let child = Process {
                         mem: self.mem.clone(),
                         entry: 0, stack_top: 0,
@@ -965,6 +1008,9 @@ impl Process {
                         dead: false,
                         brk: self.brk, mmap_top: self.mmap_top,
                         fds: self.fds.clone(),
+                        fdmap: self.fdmap.clone(),
+                        last_gfd: None,
+                        force_eof: false,
                         pipes: self.pipes.clone(),
                         sigactions: self.sigactions,
                         restorers: self.restorers,
@@ -1022,9 +1068,24 @@ impl Process {
                     self.fds.insert(f[1], 1);
                     self.pipes.insert(f[0]);
                     self.pipes.insert(f[1]);
+                    // 注册到 fdmap：guest fd = 最小空位
+                    {
+                        let mut m: [i32; 2] = [0, 0];
+                        for i in 0..2 {
+                            let mut g = 3i32;
+                            while self.fdmap.contains_key(&g) { g += 1; }
+                            self.fdmap.insert(g, f[i]);
+                            { let mut s2 = self.shared.lock().unwrap(); *s2.host_refs.entry(f[i]).or_insert(0) += 1; }
+                            m[i] = g;
+                        }
+                        f = m;
+                    }
                     // 非阻塞：read/write 得 EAGAIN 时让出调度，恢复后重试
                     unsafe { fcntl(f[0], 4 /*F_SETFL*/, 0x800 /*O_NONBLOCK*/) };
                     unsafe { fcntl(f[1], 4, 0x800) };
+                    self.nb_fds.insert(f[0]);
+                    self.nb_fds.insert(f[1]);
+                    if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[pipe] host_fds={:?} guest_fds={:?} fdmap={:?}", self.fds.keys().collect::<Vec<_>>(), f, self.fdmap); }
                     self.mem.write_bytes(a(0), &f[0].to_le_bytes());
                     self.mem.write_bytes(a(0) + 4, &f[1].to_le_bytes());
                 }
@@ -1075,10 +1136,23 @@ impl Process {
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[read] fd={} len={} r={} ispipe={} errno={}", fd, len, r, self.pipes.contains(&fd), err);
                 }
-                if r == -1 && err == 11 && self.pipes.contains(&fd) {
-                    // EAGAIN：让出，恢复后从 svc 重试
-                    cpu.blocked = true;
-                    return 0;
+                if r == -1 && err == 9 {
+                    let lst = std::fs::read_dir("/proc/self/fd").map(|d| d.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string())).collect::<Vec<_>>()).unwrap_or_default();
+                    let tgt = std::fs::read_link(format!("/proc/self/fd/{}", fd)).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    let t4 = std::fs::read_link("/proc/self/fd/4").map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    std::eprintln!("[read] EBADF hostfd={} target={:?} fd4={:?} /proc/fd={:?} fdmap={:?}", fd, tgt, t4, lst, self.fdmap);
+                }
+                if r == -1 && err == 11 {
+                    if self.force_eof {
+                        // 调度层判定写端已全部退出：EOF
+                        self.force_eof = false;
+                        return 0;
+                    }
+                    if self.pipes.contains(&fd) {
+                        // EAGAIN：让出，恢复后从 svc 重试
+                        cpu.blocked = true;
+                        return 0;
+                    }
                 }
                 r as i64
             }
@@ -1087,14 +1161,39 @@ impl Process {
 
                 // 宿主的 x86 ld.so.cache 会污染 guest loader：强制不可见
                 if path.ends_with("ld.so.cache") { return ENOENT; }
+                // /dev/null 等设备节点：rootfs 里没有设备文件，映射到宿主
+                if path == "/dev/null" {
+                    let r = unsafe { open(b"/dev/null\0".as_ptr().cast(), 2 /* O_RDWR */, 0) };
+                    if r >= 0 {
+                        self.fds.insert(r, 1);
+                        let mut g = 3i32;
+                        while self.fdmap.contains_key(&g) { g += 1; }
+                        self.fdmap.insert(g, r);
+                        return g as i64;
+                    }
+                }
                 let hpath = self.host_path(&path);
                 let mut cpath = hpath.into_bytes();
                 cpath.push(0);
                 let r = unsafe { open(cpath.as_ptr().cast(), Self::host_flags(a(2)) as i32, a(3) as u32) };
+                let mut gret: i64 = r as i64;
                 if r >= 0 {
                     self.fds.insert(r, 1);
+                    // 分配 guest fd（>=3 最小空位）
+                    let mut g = 3i32;
+                    while self.fdmap.contains_key(&g) { g += 1; }
+                    self.fdmap.insert(g, r);
+                    { let mut s = self.shared.lock().unwrap(); *s.host_refs.entry(r).or_insert(0) += 1; }
+                    gret = g as i64;
                 }
-                if std::env::var("VELA_SYSTRACE").is_ok() {
+                let _ = gret;
+                let ret_open = if r >= 0 { gret } else { r as i64 };
+                // SYSTRACE 段不改动语义
+                let syson = std::env::var("VELA_SYSTRACE").is_ok();
+                if !syson {
+                    return ret_open;
+                }
+                if syson {
                     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                     let host_view = if a(1) > 0x4000_0000_0000 { unsafe { std::slice::from_raw_parts(a(1) as *const u8, 24) } } else { &[] };
                     if a(1) > 0x4000_0000_0000 {
@@ -1120,15 +1219,44 @@ impl Process {
                     }
                     std::eprintln!("[ret] openat ptr={:#x} raw={:02x?} flags={:#x}={} errno={} hpath={}", a(1), &self.mem.read_bytes(a(1), 16), a(2), r, e, String::from_utf8_lossy(&cpath[..cpath.len().saturating_sub(1)]));
                                     }
-                r as i64
+                ret_open
             }
             SYS_CLOSE => {
+                // close(gfd)：删该 guest 映射；宿主 fd 仅当无其它 guest 引用才走引用计数/真关
+                let gfd = self.last_gfd.take().unwrap_or(a(0) as i32);
                 let fd = a(0) as i32;
-                // 引用计数：fork 出的进程共享宿主 fd，全部进程关完才真正 close
-                let real_close = match self.fds.get_mut(&fd) {
-                    Some(cnt) => { *cnt -= 1; *cnt == 0 }
-                    None => true,
+                let had_map = gfd > 2 && self.fdmap.contains_key(&gfd);
+                self.fdmap.remove(&gfd);
+                if !had_map {
+                    // guest 层已无此 fd（重复 close）：假成功，不再触碰全局计数
+                    if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[close] gfd={} EBADF (fake ok)", gfd); }
+                    0
+                } else {
+                let fd = a(0) as i32;
+                let local_mapped = self.fdmap.values().any(|h| *h == fd);
+                let real_close = if local_mapped || fd <= 2 {
+                    // 宿主 std fd（0/1/2）永不真关——bash 重定向恢复会 close 其别名，关掉即失终端
+                    false
+                } else {
+                    // 全局引用计数（跨进程）：归零才真关
+                    let mut s = self.shared.lock().unwrap();
+                    let zero = match s.host_refs.get_mut(&fd) {
+                        Some(c) => { *c = c.saturating_sub(1); *c == 0 }
+                        None => {
+                            // 未注册（老路径）：局部计数兜底
+                            match self.fds.get_mut(&fd) {
+                                Some(cnt) => { *cnt -= 1; *cnt == 0 }
+                                None => true,
+                            }
+                        }
+                    };
+                    if zero { s.host_refs.remove(&fd); }
+                    let _ = self.fds.remove(&fd);
+                    zero
                 };
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    std::eprintln!("[close] gfd={} host={} refs={:?} real_close={} fdmap={:?}", gfd, fd, self.fds.get(&fd), real_close, self.fdmap);
+                }
                 if real_close {
                     self.fds.remove(&fd);
                     (unsafe { 
@@ -1136,6 +1264,7 @@ impl Process {
                 } else {
                     // 还有多份引用：假成功
                     0
+                }
                 }
             }
             SYS_LSEEK => unsafe { lseek(a(0) as i32, a(1) as i64, a(2) as i32) },
@@ -1370,8 +1499,29 @@ impl Process {
                 if a(1) == 4 {
                     if (a(2) as i64 & 0x800) != 0 { self.nb_fds.insert(a(0) as i32); }
                     else { self.nb_fds.remove(&(a(0) as i32)); }
+                    0
+                } else if a(1) == 0 || a(1) == 1030 {
+                    // F_DUPFD / F_DUPFD_CLOEXEC：fdmap 表内复制
+                    let mut g = 3i32;
+                    while self.fdmap.contains_key(&g) { g += 1; }
+                    let host = a(0) as i32;
+                    self.fdmap.insert(g, host);
+                    self.fds.entry(host).and_modify(|c| { *c += 1; }).or_insert(2);
+                    { let mut s2 = self.shared.lock().unwrap(); *s2.host_refs.entry(host).or_insert(0) += 1; }
+                    g as i64
+                } else if a(1) == 1 || a(1) == 2 {
+                    // F_GETFD / F_SETFD
+                    if a(1) == 1 {
+                        let r = unsafe { fcntl(a(0) as i32, 1, 0) };
+                        if r >= 0 { r as i64 } else { -unsafe { *__errno_location() } as i64 }
+                    } else { 0 }
+                } else if a(1) == 3 {
+                    // F_GETFL
+                    let r = unsafe { fcntl(a(0) as i32, 3, 0) };
+                    if r >= 0 { r as i64 } else { -unsafe { *__errno_location() } as i64 }
+                } else {
+                    0
                 }
-                0
             }
             // ---- 网络：沙箱 poll/ppoll/recvmsg 不可靠；socket 强制阻塞（沙箱禁非阻塞 recv）----
             SYS_SOCKET => {
@@ -1593,16 +1743,40 @@ impl Process {
             SYS_DUP | SYS_DUP3 => {
                 let fd = a(0) as i32;
                 let newfd = a(1) as i32;
-                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[dup] pid={} op={} old={} new={}", self.pid, if num==SYS_DUP3 {"dup3"} else {"dup"}, fd, newfd); }
-                let r = if num == SYS_DUP3 && newfd >= 0 {
-                    // dup3/dup2 语义：复制到指定号（先关旧的）
-                    unsafe { close(newfd); dup2(fd, newfd) }
+                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[dup] pid={} num={} op={} old={} new={} x=[{:02x},{:02x},{:02x},..x8={:02x} x19={:02x} lr={:x} pc={:x}]", self.pid, num, if num==SYS_DUP3 {"dup3"} else {"dup"}, fd, newfd, cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[8], cpu.x[19], cpu.x[30], cpu.pc); }
+                let dbg_fd = unsafe { fcntl(fd, 3, 0) };
+                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[dup] F_GETFL({})={}", fd, dbg_fd); }
+                // 宿主可能禁指定号 dup：fdmap 表内模拟
+                let host = match self.fdmap.get(&fd) { Some(h) => *h, None => fd };
+                let mut r: i32;
+                if num == SYS_DUP3 && newfd >= 0 {
+                    if newfd < 3 {
+                        // std fd 重定向：映射到新 host（原 std 保留在 fds 引用外）
+                        self.fdmap.insert(newfd, host);
+                        self.fds.entry(host).and_modify(|c| { *c += 1; }).or_insert(2);
+                        { let mut s2 = self.shared.lock().unwrap(); *s2.host_refs.entry(host).or_insert(0) += 1; }
+                        r = newfd;
+                    } else if let Some(oldh) = self.fdmap.get(&newfd) {
+                        let oldh = *oldh;
+                        self.fds.entry(oldh).and_modify(|c| { *c = c.saturating_sub(1); });
+                        self.fdmap.remove(&newfd);
+                    }
+                    self.fdmap.insert(newfd, host);
+                    self.fds.entry(host).and_modify(|c| { *c += 1; }).or_insert(2);
+                    { let mut s2 = self.shared.lock().unwrap(); *s2.host_refs.entry(host).or_insert(0) += 1; }
+                    r = newfd;
                 } else {
-                    unsafe { fcntl(fd, 0 /* F_DUPFD */, 0) }
-                };
+                    let mut g = 3i32;
+                    while self.fdmap.contains_key(&g) { g += 1; }
+                    self.fdmap.insert(g, host);
+                    self.fds.entry(host).and_modify(|c| { *c += 1; }).or_insert(2);
+                    { let mut s2 = self.shared.lock().unwrap(); *s2.host_refs.entry(host).or_insert(0) += 1; }
+                    r = g;
+                }
+                let _ = host;
                 if r >= 0 {
-                    self.fds.insert(r, 1);
-                    if self.pipes.contains(&fd) { self.pipes.insert(r); }
+                    self.fds.insert(host, self.fds.get(&host).copied().unwrap_or(1).max(1));
+                    if self.pipes.contains(&host) { self.pipes.insert(host); }
                 }
                 r as i64
             }
@@ -1736,6 +1910,23 @@ impl Process {
                     Ok(_) => { self.cwd = joined; 0 }
                     Err(e) => { eprintln!("[chdir] {}: {}", joined, e); -e.raw_os_error().unwrap_or(2) as i64 }
                 }
+            }
+            155 => { 0 } // setrlimit
+            439 => {
+                // faccessat2: 按 faccessat 处理
+                let path = self.mem.read_cstr(a(1));
+                let hpath = self.host_path(&path);
+                if std::path::Path::new(&hpath).exists() { 0 } else { ENOENT }
+            }
+            169 => {
+                // reboot（glibc 某些路径探测）；成功返回 0
+                0
+            }
+            168 => {
+                // sched_getaffinity：全 4 核掩码
+                let n = (a(2) as usize).min(8);
+                if n >= 8 { self.mem.write_bytes(a(1), &[0x0f, 0, 0, 0, 0, 0, 0, 0]); }
+                8
             }
             SYS_GETCWD => {
                 let s = format!("{}\0", self.cwd);
