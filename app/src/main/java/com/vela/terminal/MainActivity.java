@@ -89,7 +89,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.10";
+        String ver = "v0.9.11";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -107,7 +107,7 @@ public class MainActivity extends Activity {
             try {
                 InputStream in = getAssets().open("rootfs.tar.gz");
                 java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(in, 65536);
-                int[] stat = untar(gz, files);
+                int[] stat = untar(gz, new File(rootfsDir));
                 gz.close();
                 File vshF = new File(rootfsDir, "bin/vsh");
                 if (!vshF.exists()) throw new RuntimeException("解压完成但 rootfs/bin/vsh 不存在（entries=" + stat[0] + " files=" + stat[1] + "）");
@@ -249,9 +249,9 @@ public class MainActivity extends Activity {
                 boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
                 kind = "ELF " + lv.length() + "B";
             }
-            s.localNote("[VelaTerminal v0.9.10 | libvela " + kind + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.11 | libvela " + kind + " | " + bootStat + "]");
         } catch (Exception e) {
-            s.localNote("[VelaTerminal v0.9.10 | libvela info err: " + e + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.11 | libvela info err: " + e + " | " + bootStat + "]");
         }
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
