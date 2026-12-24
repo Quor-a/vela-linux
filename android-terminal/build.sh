@@ -21,9 +21,9 @@ $BT/d8 --release --lib $AJ --output $WORK/apk $(find $WORK/classes -name '*.clas
 # 5. copy native lib + assets into apk structure
 mkdir -p $WORK/apk/lib/arm64-v8a $WORK/apk/assets
 cp $APP/app/src/main/jniLibs/arm64-v8a/*.so $WORK/apk/lib/arm64-v8a/
-cp $APP/app/src/main/assets/gsh.elf $APP/app/src/main/assets/busybox $WORK/apk/assets/
+cp $APP/app/src/main/assets/* $WORK/apk/assets/
 # 6. add dex + resources into base.apk
-cd $WORK/apk && cd $WORK/apk && zip -q $WORK/base.apk classes.dex lib/arm64-v8a/*.so assets/gsh.elf
+cd $WORK/apk && zip -q $WORK/base.apk classes.dex lib/arm64-v8a/*.so assets/*
 # 7. align + sign（固定 keystore：签名稳定，可覆盖安装）
 $BT/zipalign -f 4 $WORK/base.apk $WORK/vela-aligned.apk
 KS=$APP/vela.keystore

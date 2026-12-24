@@ -73,7 +73,7 @@ const SYS_WAIT4: u64 = 260;
 const SYS_CLONE3: u64 = 435;
 const SYS_EXECVE: u64 = 221;
 const SYS_PREAD64: u64 = 67;
-const SYS_SENDFILE_DUP: u64 = 71;
+const SYS_SENDFILE_A64: u64 = 71;
 const SYS_PRCTL: u64 = 167;
 const SYS_PRLIMIT64: u64 = 261;
 const SYS_GETRANDOM: u64 = 278;
@@ -138,6 +138,13 @@ extern "C" {
     fn fchmod(fd: i32, mode: u32) -> i32;
     fn utime(path: *const i8, times: *const u8) -> i32;
     fn umask(m: u32) -> u32;
+    fn unlink(p: *const i8) -> i32;
+    fn rmdir(p: *const i8) -> i32;
+    fn symlink(t: *const i8, p: *const i8) -> i32;
+    fn link(a: *const i8, b: *const i8) -> i32;
+    fn rename(a: *const i8, b: *const i8) -> i32;
+    fn chown(p: *const i8, u: u32, g: u32) -> i32;
+    fn mknod(p: *const i8, m: u32, dev: u64) -> i32;
     #[link_name = "utimensat"]
     fn utimensat_host(dfd: i32, buf: *const u8, flags: u32) -> i32;
     fn nanosleep(req: *const u8, rem: *mut u8) -> i32;
@@ -146,6 +153,12 @@ extern "C" {
 }
 
 fn want_in2() -> u16 { 0x1 }
+
+fn cstr_lit(p: &str) -> *const i8 {
+    // Rust 侧 C 字符串：把 &str 转为 NUL 结尾，生命周期内有效
+    thread_local! { static CELL: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new()); }
+    CELL.with(|c| { let mut c = c.borrow_mut(); c.clear(); c.extend_from_slice(p.as_bytes()); c.push(0); c.as_ptr() as *const i8 })
+}
 
 fn ns_ret(r: isize) -> i64 {
     if r < 0 { -(unsafe { *__errno_location() } as i64) } else { r as i64 }
@@ -868,6 +881,46 @@ impl Process {
         }
     }
 
+    /// 虚拟 /proc：把当前进程/系统快照写到 rootfs/proc（宿主真实目录），open/getdents 照常读
+    fn refresh_proc(&self) {
+        let pd = self.root.join("proc");
+        let _ = std::fs::create_dir_all(&pd);
+        // 全局文件
+        for (name, src) in [("uptime", "/proc/uptime"), ("loadavg", "/proc/loadavg"), ("meminfo", "/proc/meminfo"), ("net/dev", "/proc/net/dev"), ("net/route", "/proc/net/route"), ("net/arp", "/proc/net/arp")] {
+            let dst = pd.join(name);
+            if let Some(par) = dst.parent() { let _ = std::fs::create_dir_all(par); }
+            if dst.exists() { continue; } // 全局只生成一次（uptime 略旧无妨）
+            if let Ok(c) = std::fs::read_to_string(src) { let _ = std::fs::write(&dst, c); }
+        }
+        let _ = std::fs::write(pd.join("cpuinfo"), "processor\t: 0\nBogoMIPS\t: 100.00\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture\t: 8\n\n");
+        let _ = std::fs::write(pd.join("version"), "Linux version 6.1.0-vela (aarch64) #1 SMP\n");
+        let _ = std::fs::write(pd.join("stat"), "cpu  100 0 50 9000 0 0 0 0 0 0\ncpu0 100 0 50 9000 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1735000000\nprocesses 10\nprocs_running 1\nprocs_blocked 0\n");
+        // 进程快照
+        let mut pids: Vec<u64> = Vec::new();
+        if let Ok(s2) = self.shared.lock() {
+            for &pp in s2.ppid.keys() { pids.push(pp); }
+        }
+        if !pids.contains(&self.pid) { pids.push(self.pid); }
+        for &pid in &pids {
+            let pdir = pd.join(pid.to_string());
+            let _ = std::fs::create_dir_all(&pdir);
+            let ppid = if pid == self.pid { self.ppid_get() } else { if let Ok(s2) = self.shared.lock() { s2.ppid.get(&pid).copied().unwrap_or(0) } else { 0 } };
+            let comm = if pid == self.pid { "bash" } else { "child" };
+            let _ = std::fs::write(pdir.join("comm"), format!("{}\n", comm));
+            let _ = std::fs::write(pdir.join("cmdline"), format!("{}\0", comm));
+            let _ = std::fs::write(pdir.join("status"), format!("Name:\t{}\nState:\tS (sleeping)\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n", comm, pid, ppid));
+            let _ = std::fs::write(pdir.join("stat"), format!("{} ({}) S {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 {} 1048576 128 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", pid, comm, ppid, ppid, pid));
+        }
+        // self → 本进程
+        let selfl = pd.join("self");
+        let _ = std::fs::remove_file(&selfl);
+        let _ = std::os::unix::fs::symlink(self.pid.to_string(), &selfl);
+    }
+
+    fn ppid_get(&self) -> u64 {
+        if let Ok(s2) = self.shared.lock() { s2.ppid.get(&self.pid).copied().unwrap_or(0) } else { 0 }
+    }
+
     pub fn syscall(&mut self, cpu: &mut vela_cpu::Cpu) -> i64 {
         // 投递别的进程发来的信号（kill/SIGCHLD）：每次 syscall 边界轮询。
         // rt_sigreturn 期间不投：嵌套帧会覆盖待恢复的 ucontext。
@@ -1124,8 +1177,9 @@ impl Process {
             SYS_WRITE => {
                 if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[write] fd={} len={}", a(0) as i32, a(2)); }
                 let fd = a(0) as i32;
+                let hfd = if fd > 2 { self.fdmap.get(&fd).copied().unwrap_or(fd) } else { fd };
                 let buf = self.mem.read_bytes(a(1), a(2) as usize);
-                let r = (unsafe { write(fd, buf.as_ptr(), buf.len()) }) as i64;
+                let r = (unsafe { write(hfd, buf.as_ptr(), buf.len()) }) as i64;
                 let werr = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if r == -1 && werr == 11 && self.pipes.contains(&fd) {
                     cpu.blocked = true;
@@ -1154,9 +1208,11 @@ impl Process {
             }
             SYS_READ => {
                 let fd = a(0) as i32;
+                // guest fd → 宿主 fd（fdmap 缺失时保持原值，兼容历史直通行为）
+                let hfd = if fd > 2 { self.fdmap.get(&fd).copied().unwrap_or(fd) } else { fd };
                 let len = a(2) as usize;
                 let mut buf = vec![0u8; len];
-                let r = unsafe { read(fd, buf.as_mut_ptr(), len) };
+                let r = unsafe { read(hfd, buf.as_mut_ptr(), len) };
                 if r > 0 {
                     self.mem.write_bytes(a(1), &buf[..r as usize]);
                 }
@@ -1186,6 +1242,7 @@ impl Process {
             }
             SYS_OPENAT => {
                 let path = self.mem.read_cstr(a(1));
+                if path.starts_with("/proc") { self.refresh_proc(); }
 
                 // 宿主的 x86 ld.so.cache 会污染 guest loader：强制不可见
                 if path.ends_with("ld.so.cache") { return ENOENT; }
@@ -1473,11 +1530,24 @@ impl Process {
                 }
             }
             SYS_FSYNC => ns_ret(unsafe { fsync(a(0) as i32) } as isize),
-            SYS_SENDFILE => {
-                let mut off = if a(2) != 0 { self.mem.read_bytes(a(2), 8).try_into().unwrap() } else { [0u8; 8] };
-                let mut offv = i64::from_le_bytes(off);
-                let r = unsafe { sendfile(a(0) as i32, a(1) as i32, &mut offv, a(3) as usize) };
-                if r >= 0 && a(2) != 0 { self.mem.write_bytes(a(2), &offv.to_le_bytes()); }
+            SYS_SENDFILE_A64 | SYS_SENDFILE => {
+                // fd 均为 guest fd：映射到宿主；offset==NULL 语义 = 用并推进 in_fd 当前偏移
+                let hfd_in = if a(1) > 2 { self.fdmap.get(&(a(1) as i32)).copied().unwrap_or(a(1) as i32) } else { a(1) as i32 };
+                let hfd_out = if a(0) > 2 { self.fdmap.get(&(a(0) as i32)).copied().unwrap_or(a(0) as i32) } else { a(0) as i32 };
+                let mut offv = if a(2) != 0 {
+                    i64::from_le_bytes(self.mem.read_bytes(a(2), 8).try_into().unwrap())
+                } else {
+                    unsafe { lseek(hfd_in, 0, 1 /*SEEK_CUR*/) }
+                };
+                let r = unsafe { sendfile(hfd_out, hfd_in, &mut offv, a(3) as usize) };
+                if r >= 0 {
+                    if a(2) != 0 {
+                        self.mem.write_bytes(a(2), &offv.to_le_bytes());
+                    } else {
+                        // 推进 in_fd 文件偏移（NULL offset 语义）
+                        unsafe { lseek(hfd_in, offv, 0 /*SEEK_SET*/) };
+                    }
+                }
                 ns_ret(r as isize)
             }
             SYS_TIMES => {
@@ -1488,6 +1558,42 @@ impl Process {
                 t as i64
             }
             SYS_UMASK => ns_ret(unsafe { umask(a(0) as u32) } as isize),
+            35 => { // unlinkat(dirfd, path, flags)
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let r = if a(2) & 0x200 != 0 { unsafe { rmdir(cstr_lit(&p)) } } else { unsafe { unlink(cstr_lit(&p)) } };
+                ns_ret(r as isize)
+            }
+            36 => { // symlinkat(target, dirfd, linkpath)
+                let t = self.mem.read_cstr(a(0));
+                let p = self.host_path(&self.mem.read_cstr(a(2)));
+                let mut c = p.into_bytes(); c.push(0);
+                let mut ct = t.into_bytes(); ct.push(0);
+                ns_ret(unsafe { symlink(ct.as_ptr().cast(), c.as_ptr().cast()) } as isize)
+            }
+            37 => { // linkat
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let q = self.host_path(&self.mem.read_cstr(a(3)));
+                let mut c = p.into_bytes(); c.push(0);
+                let mut d = q.into_bytes(); d.push(0);
+                ns_ret(unsafe { link(c.as_ptr().cast(), d.as_ptr().cast()) } as isize)
+            }
+            38 => { // renameat
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let q = self.host_path(&self.mem.read_cstr(a(3)));
+                let mut c = p.into_bytes(); c.push(0);
+                let mut d = q.into_bytes(); d.push(0);
+                ns_ret(unsafe { rename(c.as_ptr().cast(), d.as_ptr().cast()) } as isize)
+            }
+            54 => { // fchownat(dirfd, path, uid, gid)
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let mut c = p.into_bytes(); c.push(0);
+                ns_ret(unsafe { chown(c.as_ptr().cast(), a(2) as u32, a(3) as u32) } as isize)
+            }
+            33 => { // mknodat
+                let p = self.host_path(&self.mem.read_cstr(a(1)));
+                let mut c = p.into_bytes(); c.push(0);
+                ns_ret(unsafe { mknod(c.as_ptr().cast(), a(2) as u32, a(3) as u64) } as isize)
+            }
             SYS_POLL_DUP => {
                 // poll(fds, nfds, timeout)：非阻塞探测（沙箱 fd 都视作可读就绪/写就绪）
                 let nfds = a(2) as usize;
@@ -1625,7 +1731,7 @@ impl Process {
             }
             SYS_GETPID => self.pid as i64,
             SYS_GETTID => if cpu.tid != 0 { cpu.tid as i64 } else { self.pid as i64 },
-            SYS_SENDFILE => {
+            SYS_SENDFILE_A64 | SYS_SENDFILE => {
                 // sendfile(out=a0, in=a1, offset*=a2, count=a3)：pread + write 到宿主 fd
                 let out = a(0) as i32;
                 let inp = a(1) as i32;
@@ -1633,7 +1739,8 @@ impl Process {
                     let b = self.mem.read_bytes(a(2), 8);
                     i64::from_le_bytes(b.try_into().unwrap())
                 } else {
-                    -1
+                    // NULL offset：用 in_fd 当前文件偏移
+                    unsafe { lseek(inp, 0, 1 /*SEEK_CUR*/) }
                 };
                 let count = a(3) as usize;
                 let mut buf = vec![0u8; count];
@@ -1644,6 +1751,9 @@ impl Process {
                 if a(2) != 0 {
                     off += w;
                     self.mem.write_bytes(a(2), &off.to_le_bytes());
+                } else {
+                    // 推进 in_fd 文件偏移（NULL offset 语义）
+                    unsafe { lseek(inp, off + w, 0 /*SEEK_SET*/) };
                 }
                 w
             }
@@ -2003,10 +2113,18 @@ impl Process {
             }
             SYS_STATX => ENOSYS, // glibc/musl 收到 ENOSYS 会回退到 fstat/stat
             SYS_GETDENTS64 => {
+                // guest fd → 宿主 fd（不能拿 guest fd 直接 syscall）
+                let hfd = if a(0) > 2 { self.fdmap.get(&(a(0) as i32)).copied().unwrap_or(a(0) as i32) } else { a(0) as i32 };
+                if hfd > 2 {
+                    // 判断是否 /proc 句柄：通过 /proc/self/fd 链接目标
+                    let tgt = std::fs::read_link(format!("/proc/self/fd/{}", hfd)).unwrap_or_default();
+                    let ts = tgt.to_string_lossy().to_string();
+                    if ts.contains("/proc/") { self.refresh_proc(); }
+                }
                 // 不能把 guest 地址直接当宿主指针；先读进宿主缓冲再拷回 guest
                 let len = (a(2) as usize).min(1 << 20);
                 let mut buf = vec![0u8; len];
-                let r = unsafe { syscall(HOST_GETDENTS64, a(0) as i64, buf.as_mut_ptr() as i64, len as i64) } as i64;
+                let r = unsafe { syscall(HOST_GETDENTS64, hfd as i64, buf.as_mut_ptr() as i64, len as i64) } as i64;
                 if r > 0 {
                     self.mem.write_bytes(a(1), &buf[..r as usize]);
                 }
@@ -2052,6 +2170,7 @@ impl Process {
                 };
                 let fd = if pathaddr != 0 {
                     // newfstatat 带路径：AT_FDCWD(-100) 或 dirfd + 相对路径
+                    { let _p = self.mem.read_cstr(a(1)); if _p.starts_with("/proc") { self.refresh_proc(); } }
                     let gpath = self.mem.read_cstr(pathaddr);
                     if gpath.is_empty() {
                         fd
