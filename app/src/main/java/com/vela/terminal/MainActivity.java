@@ -87,7 +87,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.7";
+        String ver = "v0.9.8";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -210,6 +210,20 @@ public class MainActivity extends Activity {
             "SHELL=/bin/vsh",
         };
         VelSession s = new VelSession(cmd, getFilesDir().getAbsolutePath(), env, null);
+        // 启动横幅：版本 + libvela 大小/类型，屏幕自证装的哪版
+        try {
+            File lv = new File(ndir, "libvela.so");
+            byte[] hdr = new byte[20];
+            String kind = "?";
+            try (InputStream is = new FileInputStream(lv)) {
+                is.read(hdr);
+                boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
+                kind = "ELF " + lv.length() + "B";
+            }
+            s.localNote("[VelaTerminal v0.9.8 | libvela " + kind + "]");
+        } catch (Exception e) {
+            s.localNote("[VelaTerminal v0.9.8 | libvela info err: " + e + "]");
+        }
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
             fs.drain();

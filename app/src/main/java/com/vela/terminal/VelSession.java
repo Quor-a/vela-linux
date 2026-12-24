@@ -72,6 +72,13 @@ public class VelSession {
         }
     }
 
+    /** 在 UI 端直接往屏幕塞一行本地提示（不经进程） */
+    public void localNote(String s) {
+        byte[] b = (s + "\r\n").getBytes();
+        synchronized (lock) { queue.add(b); }
+        ui.post(() -> { Listener L; synchronized (VelSession.this) { L = listener; } if (L != null) L.onData(); });
+    }
+
     public void write(String s) {
         try {
             stdin.write(s.getBytes("UTF-8"));
