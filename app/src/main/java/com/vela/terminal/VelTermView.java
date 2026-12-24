@@ -149,9 +149,19 @@ public class VelTermView extends View implements GestureDetector.OnGestureListen
                 }
                 textPaint.setColor(fgc);
                 textPaint.setFakeBoldText((TermScreen.flags(a) & 1) != 0);
-                StringBuilder sb = new StringBuilder();
-                for (int k = start; k < c; k++) sb.append(line[k].ch == 0 ? ' ' : line[k].ch);
-                cv.drawText(sb.toString(), start * charW, y, textPaint);
+                // 含宽字符的段逐格画（CJK 字宽≠网格宽，整串画会漂移）；纯 ASCII 整串画
+                boolean hasWide = false;
+                for (int k = start; k < c; k++) if (TermScreen.isWide(line[k].ch)) { hasWide = true; break; }
+                if (hasWide) {
+                    for (int k = start; k < c; k++) {
+                        if (line[k].ch == 0) continue;
+                        cv.drawText(String.valueOf(line[k].ch), k * charW, y, textPaint);
+                    }
+                } else {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = start; k < c; k++) sb.append(line[k].ch == 0 ? ' ' : line[k].ch);
+                    cv.drawText(sb.toString(), start * charW, y, textPaint);
+                }
                 if ((TermScreen.flags(a) & 2) != 0) {
                     cv.drawRect(start * charW, vr * lineH + lineH - 2, c * charW, vr * lineH + lineH - 1, textPaint);
                 }

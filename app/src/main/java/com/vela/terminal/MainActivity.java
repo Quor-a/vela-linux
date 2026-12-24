@@ -67,7 +67,10 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, (int) (38 * dp)));
         root.addView(term, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(keys, new LinearLayout.LayoutParams(
+        android.widget.HorizontalScrollView keyScroll = new android.widget.HorizontalScrollView(this);
+        keyScroll.setHorizontalScrollBarEnabled(false);
+        keyScroll.addView(keys);
+        root.addView(keyScroll, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(root);
 
@@ -89,7 +92,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.12";
+        String ver = "v0.9.13";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -261,9 +264,9 @@ public class MainActivity extends Activity {
                 boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
                 kind = "ELF " + lv.length() + "B";
             }
-            s.localNote("[VelaTerminal v0.9.12 | libvela " + kind + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.13 | libvela " + kind + " | " + bootStat + "]");
         } catch (Exception e) {
-            s.localNote("[VelaTerminal v0.9.12 | libvela info err: " + e + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.13 | libvela info err: " + e + " | " + bootStat + "]");
         }
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
