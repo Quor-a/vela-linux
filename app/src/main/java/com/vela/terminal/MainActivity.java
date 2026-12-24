@@ -87,7 +87,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.6";
+        String ver = "v0.9.7";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -199,22 +199,8 @@ public class MainActivity extends Activity {
     private void newSession() {
         String ndir = getApplicationInfo().nativeLibraryDir;
         String vsh = rootfsDir + "/bin/vsh";
-        // libvela.so 是动态 glibc ELF：用 rootfs 自带的 loader 直启（Android 无 /lib/ld-linux）
-        // 依赖 libgcc_s.so.1/libc.so.6 在 rootfs/lib 里，--library-path 自洽
-        String ld = rootfsDir + "/lib/ld-linux-aarch64.so.1";
-        File ldF = new File(ld);
-        String[] cmd;
-        File jld = new File(ndir, "libldlinux.so");
-        if (jld.exists()) {
-            // 首选：nativeLibraryDir 里的 loader（Android 10+ 禁止 exec filesDir 下的文件，jniLibs 不受限）
-            jld.setExecutable(true, false);
-            cmd = new String[]{jld.getAbsolutePath(), "--library-path", rootfsDir + "/lib", ndir + "/libvela.so", vsh};
-        } else if (ldF.exists()) {
-            ldF.setExecutable(true, false);
-            cmd = new String[]{ld, "--library-path", rootfsDir + "/lib", ndir + "/libvela.so", vsh};
-        } else {
-            cmd = new String[]{ndir + "/libvela.so", vsh};
-        }
+        // libvela.so 是 musl 静态 ELF：直接 exec，无需 ld.so / 依赖库（Android 动态链接链不可靠）
+        String[] cmd = new String[]{ndir + "/libvela.so", vsh};
         String[] env = {
             "VELA_ROOTFS=" + rootfsDir,
             "VELA_DEBUG=1",
