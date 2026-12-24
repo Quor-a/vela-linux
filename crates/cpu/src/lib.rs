@@ -3011,7 +3011,8 @@ impl Cpu {
                     if sf == 1 {
                         ((a & 0x0000FFFF0000FFFF) << 16) | ((a >> 16) & 0x0000FFFF0000FFFF)
                     } else {
-                        panic!("unimplemented one-source REV32 sf=0 insn={:#x}", i)
+                        let x = a as u32;
+                        x.swap_bytes() as u64
                     }
                 }
                 0b000011 => if sf == 1 { a.swap_bytes() } else { (a as u32).swap_bytes() as u64 },

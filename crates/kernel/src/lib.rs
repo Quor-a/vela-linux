@@ -65,6 +65,25 @@ const SYS_SENDFILE: u64 = 71;
 const SYS_PRCTL: u64 = 167;
 const SYS_PRLIMIT64: u64 = 261;
 const SYS_GETRANDOM: u64 = 278;
+// 网络
+const SYS_SOCKET: u64 = 198;
+const SYS_SOCKETPAIR: u64 = 199;
+const SYS_ACCEPT: u64 = 202;
+const SYS_CONNECT: u64 = 203;
+const SYS_BIND: u64 = 200;
+const SYS_LISTEN: u64 = 201;
+const SYS_ACCEPT4: u64 = 242;
+const SYS_GETSOCKNAME: u64 = 204;
+const SYS_GETPEERNAME: u64 = 205;
+const SYS_SENDTO: u64 = 206;
+const SYS_RECVFROM: u64 = 207;
+const SYS_SETSOCKOPT: u64 = 208;
+const SYS_GETSOCKOPT: u64 = 209;
+const SYS_SHUTDOWN: u64 = 210;
+const SYS_SENDMSG: u64 = 211;
+const SYS_RECVMSG: u64 = 212;
+const SYS_POLL: u64 = 23;
+const SYS_PPOLL: u64 = 73;
 
 // errno（Linux 值的负数形式作为返回值）
 const EBADF: i64 = -9;
@@ -89,6 +108,8 @@ extern "C" {
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
+    fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, addrlen: *mut u32) -> isize;
+    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, addrlen: u32) -> isize;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn isatty(fd: i32) -> i32;
@@ -473,6 +494,8 @@ pub struct Process {
     brk: u64,
     mmap_top: u64,
     fds: HashMap<i32, u32>, // 宿主 fd -> 引用计数（fork 共享宿主 fd，归零才 close）
+    pub nb_fds: std::collections::HashSet<i32>,
+    /// 记录按 O_NONBLOCK 创建的 socket fd（沙箱强制阻塞，kernel 模拟 EAGAIN）
     pipes: std::collections::HashSet<i32>, // O_NONBLOCK 管道（EAGAIN 时让出）
     /// 已注册信号处理函数地址（0 = 默认行为）
     sigactions: [u64; 65],
@@ -646,6 +669,7 @@ impl Process {
             dead: false,
             brk: (brk_start + PAGE - 1) & !(PAGE - 1),
             mmap_top: MMAP_TOP,
+            nb_fds: std::collections::HashSet::new(),
             fds: HashMap::new(),
             pipes: std::collections::HashSet::new(),
             pid: 1,
@@ -936,6 +960,7 @@ impl Process {
                         mem: self.mem.clone(),
                         entry: 0, stack_top: 0,
                         cwd: self.cwd.clone(),
+                        nb_fds: self.nb_fds.clone(),
                         child_saved_fds: Some(saved),
                         dead: false,
                         brk: self.brk, mmap_top: self.mmap_top,
@@ -1059,6 +1084,9 @@ impl Process {
             }
             SYS_OPENAT => {
                 let path = self.mem.read_cstr(a(1));
+
+                // 宿主的 x86 ld.so.cache 会污染 guest loader：强制不可见
+                if path.ends_with("ld.so.cache") { return ENOENT; }
                 let hpath = self.host_path(&path);
                 let mut cpath = hpath.into_bytes();
                 cpath.push(0);
@@ -1337,7 +1365,193 @@ impl Process {
                 len as i64
             }
             SYS_PRLIMIT64 | SYS_SYSINFO | SYS_PRCTL => 0,
-            SYS_FCNTL => 0,
+            SYS_FCNTL => {
+                // F_SETFL(4)：guest 设 O_NONBLOCK(0x800) 时记录（沙箱强制阻塞，recvfrom 模拟 EAGAIN）
+                if a(1) == 4 {
+                    if (a(2) as i64 & 0x800) != 0 { self.nb_fds.insert(a(0) as i32); }
+                    else { self.nb_fds.remove(&(a(0) as i32)); }
+                }
+                0
+            }
+            // ---- 网络：沙箱 poll/ppoll/recvmsg 不可靠；socket 强制阻塞（沙箱禁非阻塞 recv）----
+            SYS_SOCKET => {
+                let map: u64 = if cfg!(target_arch = "x86_64") { 41 } else { num };
+                let want_nb = (a(1) as i64 & 0x800) != 0;
+                let ty = a(1) as i64 & !0x80800; // 剥 SOCK_NONBLOCK|SOCK_CLOEXEC
+                let r = unsafe { syscall(map as i64, a(0) as i64, ty, a(2) as i64) };
+                if r >= 0 {
+                    if want_nb { self.nb_fds.insert(r as i32); } else { self.nb_fds.remove(&(r as i32)); }
+                }
+                if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[net] socket dom={} type={:#x} -> {}", a(0), a(1), r); }
+                r as i64
+            }
+            SYS_ACCEPT | SYS_ACCEPT4 => {
+                let map: u64 = if cfg!(target_arch = "x86_64") { match num { SYS_ACCEPT=>43, SYS_ACCEPT4=>288, _=>num } } else { num };
+                let mut ab = vec![0u8; 128];
+                let mut alv: u32 = 128;
+                let r = unsafe { syscall(map as i64, a(0) as i64, ab.as_mut_ptr() as i64, &alv as *const u32 as i64) };
+                if r >= 0 {
+                    let n = std::cmp::min(alv as usize, a(2) as usize);
+                    if a(1) != 0 { self.mem.write_bytes(a(1), &ab[..n]); }
+                    if a(2) != 0 { self.mem.write_bytes(a(2), &alv.to_le_bytes()); }
+                }
+                r as i64
+            }
+            SYS_CONNECT | SYS_BIND | SYS_LISTEN | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SHUTDOWN => {
+                let map: u64 = if cfg!(target_arch = "x86_64") {
+                    match num { SYS_CONNECT=>42, SYS_BIND=>49, SYS_LISTEN=>50, SYS_SETSOCKOPT=>54, SYS_GETSOCKOPT=>55, SYS_SHUTDOWN=>48, _=>num }
+                } else { num };
+                let alen = a(2) as usize;
+                let sbuf = self.mem.read_bytes(a(1), alen);
+                let r = unsafe { syscall(map as i64, a(0) as i64, sbuf.as_ptr() as i64, alen as i64) };
+                if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[net] connect/bind fd={} -> {}", a(0) as i32, r); }
+                r as i64
+            }
+            SYS_GETSOCKNAME | SYS_GETPEERNAME => {
+                let map: u64 = if cfg!(target_arch = "x86_64") { match num { SYS_GETSOCKNAME=>51, SYS_GETPEERNAME=>52, _=>num } } else { num };
+                let mut sb = vec![0u8; 128];
+                let mut alv: u32 = 128;
+                let r = unsafe { syscall(map as i64, a(0) as i64, sb.as_mut_ptr() as i64, &alv as *const u32 as i64) };
+                if r >= 0 {
+                    let n = std::cmp::min(alv as usize, a(3) as usize);
+                    self.mem.write_bytes(a(1), &sb[..n]);
+                    self.mem.write_bytes(a(2), &alv.to_le_bytes());
+                }
+                r as i64
+            }
+            SYS_SENDTO => {
+                let len = a(2) as usize;
+                let buf = self.mem.read_bytes(a(1), len);
+                let alen = a(5) as usize;
+                let dst = if a(4) != 0 && alen > 0 { self.mem.read_bytes(a(4), alen) } else { vec![] };
+                let r = unsafe { sendto(a(0) as i32, buf.as_ptr(), len, a(3) as i32,
+                    if dst.is_empty() { std::ptr::null() } else { dst.as_ptr() }, alen as u32) };
+                if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[net] sendto fd={} len={} -> {}", a(0) as i32, len, r); }
+                r as i64
+            }
+            SYS_RECVFROM => {
+                let len = a(2) as usize;
+                let mut buf = vec![0u8; len];
+                let mut ab = vec![0u8; 128];
+                let mut alv: u32 = 128;
+                // 非阻塞 socket（沙箱强制阻塞）：FIONREAD 判可用，无数据返回 EAGAIN
+                if self.nb_fds.contains(&(a(0) as i32)) {
+                    let mut avail: i32 = 0;
+                    let ir = unsafe { syscall(29, a(0) as i64, 0x541B, &avail as *const i32 as i64) };
+                    if ir != 0 || avail == 0 { return -11; }
+                }
+                let r = unsafe { recvfrom(a(0) as i32, buf.as_mut_ptr(), len, a(3) as i32,
+                    if a(4) != 0 { ab.as_mut_ptr() } else { std::ptr::null_mut() },
+                    if a(4) != 0 { &mut alv } else { std::ptr::null_mut() }) };
+                if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[net] recvfrom fd={} -> {}", a(0) as i32, r); }
+                if r > 0 {
+                    self.mem.write_bytes(a(1), &buf[..r as usize]);
+                    if a(4) != 0 { self.mem.write_bytes(a(4), &ab[..alv as usize]); }
+                    if a(5) != 0 { self.mem.write_bytes(a(5), &alv.to_le_bytes()); }
+                }
+                r as i64
+            }
+            SYS_SENDMSG => {
+                // 逐 iov 拼单缓冲 + libc sendto
+                let gh = self.mem.read_bytes(a(1), 56);
+                let g_iov = u64::from_le_bytes(gh[16..24].try_into().unwrap());
+                let iovlen = u64::from_le_bytes(gh[24..32].try_into().unwrap()) as usize;
+                let mut payload = vec![];
+                for i in 0..iovlen {
+                    let e = self.mem.read_bytes(g_iov + (i as u64) * 16, 16);
+                    let b = u64::from_le_bytes(e[0..8].try_into().unwrap());
+                    let l = u64::from_le_bytes(e[8..16].try_into().unwrap()) as usize;
+                    if l > 0 { payload.extend_from_slice(&self.mem.read_bytes(b, l)); }
+                }
+                let gname = u64::from_le_bytes(gh[0..8].try_into().unwrap());
+                let namelen = u32::from_le_bytes(gh[8..12].try_into().unwrap()) as usize;
+                let dst = if gname != 0 && namelen > 0 { self.mem.read_bytes(gname, namelen) } else { vec![] };
+                let r = unsafe { sendto(a(0) as i32, payload.as_ptr(), payload.len(), a(2) as i32,
+                    if dst.is_empty() { std::ptr::null() } else { dst.as_ptr() }, namelen as u32) };
+                if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[net] sendmsg fd={} -> {}", a(0) as i32, r); }
+                r as i64
+            }
+            SYS_RECVMSG => {
+                // glibc res_send：两段 iov（2B 长度头 + 数据）。整体阻塞 recvfrom 再填 iov
+                let gh = self.mem.read_bytes(a(1), 56);
+                let g_iov = u64::from_le_bytes(gh[16..24].try_into().unwrap());
+                let iovlen = u64::from_le_bytes(gh[24..32].try_into().unwrap()) as usize;
+                let gname = u64::from_le_bytes(gh[0..8].try_into().unwrap());
+                if iovlen < 1 { return -1; }
+                let e0 = self.mem.read_bytes(g_iov, 16);
+                let h0 = u64::from_le_bytes(e0[8..16].try_into().unwrap()) as usize;
+                let (b1, l1) = if iovlen >= 2 {
+                    let e1 = self.mem.read_bytes(g_iov + 16, 16);
+                    (u64::from_le_bytes(e1[0..8].try_into().unwrap()), u64::from_le_bytes(e1[8..16].try_into().unwrap()) as usize)
+                } else { (0, 0) };
+                let mut d = vec![0u8; 4096];
+                let mut ab = vec![0u8; 128];
+                let mut alv: u32 = 128;
+                // 非阻塞 socket（沙箱强制阻塞）：MSG_DONTWAIT 试探，EAGAIN 后返回 -11
+                if self.nb_fds.contains(&(a(0) as i32)) && (a(2) as i32 & 0x80) == 0 {
+                    let probe = unsafe { recvfrom(a(0) as i32, d.as_mut_ptr(), 4096, a(2) as i32 | 0x80, ab.as_mut_ptr(), &mut alv) };
+                    if probe < 0 { return -11; }
+                    alv = 128;
+                }
+                let r = unsafe { recvfrom(a(0) as i32, d.as_mut_ptr(), 4096, a(2) as i32, ab.as_mut_ptr(), &mut alv) };
+                if std::env::var("VELA_NETTRACE").is_ok() { std::eprintln!("[net] recvmsg fd={} -> {}", a(0) as i32, r); }
+                if r > 0 && (r as usize) <= l1 {
+                    let n = r as usize;
+                    self.mem.write_bytes(g_iov, &(n as u16).to_be_bytes());
+                    if h0 > 2 { self.mem.write_bytes(g_iov + 2, &vec![0u8; h0 - 2]); }
+                    if b1 != 0 { self.mem.write_bytes(b1, &d[..n]); }
+                    let mut gh_out = gh;
+                    gh_out[8..12].copy_from_slice(&alv.to_le_bytes());
+                    gh_out[48..52].copy_from_slice(&0u32.to_le_bytes());
+                    self.mem.write_bytes(a(1), &gh_out);
+                    if gname != 0 { self.mem.write_bytes(gname, &ab[..alv as usize]); }
+                    (n + h0) as i64
+                } else { r as i64 }
+            }
+            SYS_POLL | SYS_PPOLL => {
+                // 沙箱 poll/ppoll 不可靠：用 FIONREAD 探测 socket 可读，短睡轮询直到有就绪或超时
+                let nfds = a(1) as usize;
+                if nfds == 0 || a(0) == 0 { return 0; }
+                // timeout: POLL=a(2) ms；PPOLL=a(2) timespec {s64, n64}（-1 = 无限）
+                let mut timeout_ms = if num == SYS_POLL { a(2) as i64 } else {
+                    if a(2) == 0 { -1 } else {
+                        let tv = self.mem.read_bytes(a(2), 16);
+                        let sec = i64::from_le_bytes(tv[0..8].try_into().unwrap());
+                        let nsec = i64::from_le_bytes(tv[8..16].try_into().unwrap());
+                        if sec < 0 { -1 } else { sec * 1000 + nsec / 1_000_000 }
+                    }
+                };
+                let out = self.mem.read_bytes(a(0), nfds * 8);
+                let mut outbuf = out.clone();
+                let mut slept: i64 = 0;
+                loop {
+                    let mut nready = 0i64;
+                    for k in 0..nfds {
+                        let e = &out[k * 8..k * 8 + 8];
+                        let fd = i32::from_le_bytes(e[0..4].try_into().unwrap());
+                        let events = i16::from_le_bytes(e[4..6].try_into().unwrap());
+                        let mut revents: i16 = 0;
+                        if fd > 2 {
+                            let mut avail: i32 = 0;
+                            let ir = unsafe { syscall(29, fd as i64, 0x541B, &avail as *const i32 as i64) }; // ioctl FIONREAD
+                            if ir == 0 {
+                                if (events & 0x1) != 0 && avail > 0 { revents |= 0x1; }
+                                if (events & 0x4) != 0 { revents |= 0x4; } // POLLOUT：socket 总可写
+                            } else {
+                                // 非 socket（管道/设备）：保守按请求给
+                                revents |= events & (0x1 | 0x4);
+                            }
+                        }
+                        outbuf[k * 8 + 4..k * 8 + 6].copy_from_slice(&revents.to_le_bytes());
+                        if revents != 0 { nready += 1; }
+                    }
+                    if nready > 0 { self.mem.write_bytes(a(0), &outbuf); return nready; }
+                    if timeout_ms == 0 { return 0; }
+                    if timeout_ms > 0 && slept >= timeout_ms { return 0; }
+                    unsafe { syscall(35, 0i64, 10_000_000i64) }; // nanosleep 10ms
+                    slept += 10;
+                }
+            }
             SYS_FUTEX => {
                 // op 低 2 位：0=WAIT 1=WAKE；忽略 PRIVATE(128) 等高位
                 let op = a(1) & 0x7f;

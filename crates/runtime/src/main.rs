@@ -54,6 +54,8 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from("/"));
     let mut guest_env: Vec<String> = std::env::vars()
         .filter(|(k, _)| k != "_" && !k.starts_with("VELA_") && !k.starts_with("LD_") && k != "LD_PRELOAD")
+        // 可选 fixup 注入（VELA_NET_FIXUP=1 时启用）
+        .chain(std::env::var("VELA_NET_FIXUP").map(|_| ("LD_PRELOAD".to_string(), "/lib/fixups.so".to_string())).ok())
         .map(|(k, v)| format!("{}={}", k, v))
         .collect();
     if let Ok(e) = std::env::var("VELA_ENV") {
