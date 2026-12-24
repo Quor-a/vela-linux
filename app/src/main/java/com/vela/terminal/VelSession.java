@@ -52,6 +52,14 @@ public class VelSession {
             }
         } catch (IOException ignored) {
         }
+        // 进程退出/崩溃提示（黑屏定位：有此行=进程结束，无此行=进程卡住没输出）
+        byte[] msg = ("\r\n[vela 进程已退出 code=" + exitCode() + "]\r\n").getBytes();
+        synchronized (lock) { queue.add(msg); }
+        ui.post(() -> { Listener L; synchronized (VelSession.this) { L = listener; } if (L != null) L.onData(); });
+    }
+
+    private String exitCode() {
+        try { return String.valueOf(proc.exitValue()); } catch (Exception e) { return "still-alive"; }
     }
 
     /** 在 UI 线程回调里调用：消费所有缓冲输出 */
