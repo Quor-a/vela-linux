@@ -241,7 +241,13 @@ if let Some(w) = &watch {
         std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?}", addr, buf.len(), &buf[..buf.len().min(16)]);
     }
 }
-        if let Some(a) = self.check(addr, buf.len(), true) { self.fault.set(Some(a)); return; }
+        if let Some(a) = self.check(addr, buf.len(), true) {
+            if std::env::var("VELA_WMEM").is_ok() {
+                let prot = self.prot.get(&(a / PAGE)).copied();
+                std::eprintln!("[WDROP] addr={:#x} fault={:#x} prot={:?}", addr, a, prot);
+            }
+            self.fault.set(Some(a)); return;
+        }
         let mut done = 0usize;
         while done < buf.len() {
             let a = addr + done as u64;
@@ -633,6 +639,31 @@ impl Process {
             let r = self.restorers[11];
             self.deliver_signal(cpu, 11, h, r, cpu.pc);
         } else {
+            if std::env::var("VELA_REGDUMP").is_ok() {
+                for i in 0..31 { std::eprintln!("REG x{}={:#x}", i, cpu.x[i]); }
+                std::eprintln!("REG sp={:#x} pc={:#x} fault={:#x}", cpu.sp, cpu.pc, addr);
+                // dump x23 附近的 link_map 字段（904/816 等）
+                for off in [0usize, 8, 16, 24, 32, 40, 48, 752, 760, 816, 824, 832, 840, 848, 856, 864, 872, 880, 888, 896, 904, 912] {
+                    let b = self.mem.read_bytes(cpu.x[23] + off as u64, 8);
+                    std::eprintln!("LM x23+{} = {:#x}", off, u64::from_le_bytes(b.try_into().unwrap_or([0;8])));
+                }
+                // 遍历 link_map 链（l_addr+8=l_name, +24=l_next）
+                let mut cur = cpu.x[23];
+                for _ in 0..8 {
+                    if cur == 0 { break; }
+                    let h = self.mem.read_bytes(cur, 40);
+                    let la = u64::from_le_bytes(h[0..8].try_into().unwrap());
+                    let np = u64::from_le_bytes(h[8..16].try_into().unwrap());
+                    let next = u64::from_le_bytes(h[24..32].try_into().unwrap());
+                    let name = if np != 0 {
+                        let ns = self.mem.read_bytes(np, 96);
+                        let s: String = ns.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
+                        s
+                    } else { String::new() };
+                    std::eprintln!("WALK map={:#x} l_addr={:#x} name={:?} next={:#x}", cur, la, name, next);
+                    cur = next;
+                }
+            }
             if let Ok(spec) = std::env::var("VELA_DUMP") {
                 // VELA_DUMP=addr:len
                 let mut it = spec.split(':');
@@ -886,8 +917,8 @@ impl Process {
                     self.fds.insert(r, 1);
                 }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
-                    std::eprintln!("[ret] openat {}={}", path, r);
-                }
+                    std::eprintln!("[ret] openat {} flags={:#x}={}", path, a(2), r);
+                                    }
                 r as i64
             }
             SYS_CLOSE => {
@@ -941,6 +972,9 @@ impl Process {
                     self.mmap_top
                 };
                 self.mem.map(ret, len, gprot);
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    std::eprintln!("[mmap] ret={:#x} len={:#x} prot={:#x} flags={:#x} fd={} off={:#x}", ret, len, gprot, flags, a(4), a(5));
+                }
                 if flags & 0x20 == 0 && a(4) != 0 && a(4) != 0xffffffffffffffff {
                     // fd-backed：pread 进映射（缺页尾自动保持零）
                     let mut buf = vec![0u8; a(1) as usize];
@@ -955,7 +989,14 @@ impl Process {
                 ret as i64
             }
             SYS_MUNMAP => { self.mem.unmap(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1)); 0 }
-            SYS_MPROTECT => { self.mem.mprotect(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1), ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8)); 0 }
+            SYS_MPROTECT => {
+                let np = ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8);
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    std::eprintln!("[mprotect] {:#x} len={:#x} prot={:#x}", a(0), a(1), np);
+                }
+                self.mem.mprotect(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1), np);
+                0
+            }
             SYS_MADVISE => 0,
             SYS_UNAME => {
                 let s = b"Linux\0";

@@ -14,7 +14,11 @@ struct Task {
 fn install_syscall(p: &vela_kernel::Process, cpu: &mut vela_cpu::Cpu) {
     let ptr = p as *const vela_kernel::Process as *mut vela_kernel::Process;
     cpu.syscall = Some(Box::new(move |c: &mut vela_cpu::Cpu, _num| {
-        unsafe { (*ptr).syscall(c) }
+        let r = unsafe { (*ptr).syscall(c) };
+        if std::env::var("VELA_SYSTRACE").is_ok() {
+            std::eprintln!("[ret] n={} ret={:#x}", c.x[8], r);
+        }
+        r
     }));
 }
 

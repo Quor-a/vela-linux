@@ -132,8 +132,8 @@ impl Cpu {
             let i = u32::from_le_bytes(insn);
             if trace {
                 eprintln!(
-                "pc={:#x} insn={:#010x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} sp={:#x} lr={:#x} t19={:#x} t20={:#x} t25={:#x} t26={:#x} t27={:#x} t22={:#x} t23={:#x} t24={:#x} t28={:#x} f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
-                self.pc, i, self.x[0], self.x[1], self.x[2], self.x[8], self.sp, self.x[30], self.x[19], self.x[20], self.x[25], self.x[26], self.x[27], self.x[22], self.x[23], self.x[24], self.x[28],
+                "pc={:#x} insn={:#010x} x0={:#x} x4={:#x} x5={:#x} x6={:#x} x1={:#x} x2={:#x} x8={:#x} sp={:#x} lr={:#x} t19={:#x} t20={:#x} t25={:#x} t26={:#x} t27={:#x} t22={:#x} t23={:#x} t24={:#x} t28={:#x} f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
+                self.pc, i, self.x[0], self.x[4], self.x[5], self.x[6], self.x[1], self.x[2], self.x[8], self.sp, self.x[30], self.x[19], self.x[20], self.x[25], self.x[26], self.x[27], self.x[22], self.x[23], self.x[24], self.x[28],
                 self.n as u8,
                 self.z as u8,
                 self.c as u8,
@@ -262,7 +262,7 @@ impl Cpu {
             if sf == 1 {
                 let old = self.r(rd);
                 let v = match opc {
-                    0b00 => !(imm16 as u64) << shift,
+                    0b00 => !( (imm16 as u64) << shift ),
                     0b10 => (imm16 as u64) << shift,
                     _ => (old & !(0xFFFF << shift)) | ((imm16 as u64) << shift),
                 };
@@ -270,7 +270,7 @@ impl Cpu {
             } else {
                 let old = self.r32(rd) as u64;
                 let v = match opc {
-                    0b00 => (!(imm16 as u64) << shift) & 0xFFFF_FFFF,
+                    0b00 => (!( (imm16 as u64) << shift )) & 0xFFFF_FFFF,
                     0b10 => (imm16 as u64) << shift,
                     _ => (old & !(0xFFFF << shift)) | ((imm16 as u64) << shift),
                 };
@@ -764,12 +764,18 @@ impl Cpu {
                 } // RET
             }
         }
+        // DC ZVA：清 Rt 所在 64 字节对齐块（glibc memset 依赖）
+        else if i & 0xFFFF_FFE0 == 0xD50B_7420 {
+            let addr = self.r((i >> 0) & 0x1F) & !0x3F;
+            let z = [0u8; 64];
+            mem.write(addr, &z);
+        }
         // MRS
         else if i & 0xFFF0_0000 == 0xD530_0000 {
             let rd = (i >> 0) & 0x1F;
             let sysreg = (i >> 5) & 0x7FFF;
             // TPIDR_EL0 (0x5E83) / TPIDRRO_EL0 (0x5E82)：线程指针
-            let v = if sysreg == 0x5E83 || sysreg == 0x5E82 { self.tpidr } else if sysreg == 0x5807 { 7 } else { 0 }; // DCZID_EL0 = 0xd53b00e5 的 sysreg 字段 0x5807
+            let v = if sysreg == 0x5E83 || sysreg == 0x5E82 { self.tpidr } else if sysreg == 0x5807 { 4 } else { 0 }; // DCZID_EL0 = 0xd53b00e5 的 sysreg 字段 0x5807
 
             self.w(rd, v);
         }
@@ -1158,7 +1164,11 @@ impl Cpu {
             self.q[rd as usize] = d;
         }
         // SIMD 单条 LDR/STR（128 位为主）
-        else if (i >> 26) & 0xF == 0xF {
+        // bits29-26=1111 的 SIMD ld/st（0x3C/0x3D/0x7C/0x7D 前缀等）bits25-24 ∈ {0,1}；
+        // FP 标量指令（bits28-24=11110）中 bit29=1 的（FCMGE/FCMLE #0 等，grp26 也是 0xF）
+        // bits25-24=10，须排除，否则 FCMGE Dd,Dn,#0 被静默当 load 吞掉
+        // （libgcc uw_frame_state_for 依赖它，曾致 C++ 异常展开 PC 变垃圾 → abort）。
+        else if (i >> 26) & 0xF == 0xF && (i >> 24) & 3 != 2 {
             let opc = (i >> 22) & 0x3;
             let rn = (i >> 5) & 0x1F;
             let rt = i & 0x1F;
@@ -1212,11 +1222,12 @@ impl Cpu {
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("SIMDLDR rt={} addr={:#x} bytes={} data={:02x?}", rt, addr, bytes, &b[..bytes.min(16)]);
                 }
-                self.q[rt as usize][0] = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                // 不足 8 字节（B/H/S）零填充，再读入低字节
+                let mut pad = [0u8; 16];
+                pad[..b.len()].copy_from_slice(&b);
+                self.q[rt as usize][0] = u64::from_le_bytes(pad[0..8].try_into().unwrap());
                 if bytes == 16 {
-                    self.q[rt as usize][1] = u64::from_le_bytes(b[8..16].try_into().unwrap());
-                } else if bytes == 4 {
-                    self.q[rt as usize][0] &= 0xFFFF_FFFF_0000_0000;
+                    self.q[rt as usize][1] = u64::from_le_bytes(pad[8..16].try_into().unwrap());
                 }
             } else {
                 if std::env::var("VELA_TRACE").is_ok() {
@@ -1898,7 +1909,34 @@ impl Cpu {
                     let v = if sub { c - prod } else { c + prod };
                     wr_s(self, rd, v);
                 }
-            } else if bit21 == 1 && (i >> 10) & 3 == 0b10 {
+            }
+            // 标量浮点零比较族 FCMGE/FCMGT/FCMLE/FCMLT/FCMEQ（#0 形式）：
+            // 归一化 mask 0xFFBF_FC00（清 bit22=size、rn/rd；bit29 保留用于
+            // 区分 GE/LE 与 GT/LT/EQ）：
+            // FCMGE=0x7EA08800、FCMGT=0x5EA08800、FCMLE=0x7EA09800、
+            // FCMLT=0x5EA0A800、FCMEQ=0x5EA0D800（D/S 形由 bit22 区分）。
+            // libgcc uw_frame_state_for 用 FCMGE #0 判 eh_frame 基址偏移方向，
+            // 未实现会静默跳过导致异常展开 PC 变垃圾 → glibc 汇编 abort。
+            else if i & 0xFFBF_FC00 == 0x7EA0_8800 || i & 0xFFBF_FC00 == 0x5EA0_8800
+                || i & 0xFFBF_FC00 == 0x7EA0_9800 || i & 0xFFBF_FC00 == 0x5EA0_A800
+                || i & 0xFFBF_FC00 == 0x5EA0_D800
+            {
+                let fpz_mask = i & 0xFFBF_FC00;
+                let is_d = (i >> 22) & 1 == 1;
+                let vd = if is_d { f64::from_bits(self.q[rn as usize][0]) } else { f32::from_bits(self.q[rn as usize][0] as u32) as f64 };
+                let hit = if vd.is_nan() { false }
+                    else if fpz_mask == 0x7EA0_8800 { vd >= 0.0 }            // FCMGE
+                    else if fpz_mask == 0x5EA0_8800 { vd > 0.0 }             // FCMGT
+                    else if fpz_mask == 0x7EA0_9800 { vd <= 0.0 }            // FCMLE
+                    else if fpz_mask == 0x5EA0_A800 { vd < 0.0 }             // FCMLT
+                    else { vd == 0.0 };                                       // FCMEQ
+                let fill = if hit { u64::MAX } else { 0 };
+                if is_d {
+                    self.q[rd as usize] = [fill, 0];
+                } else {
+                    self.q[rd as usize] = [fill & 0xFFFF_FFFF, 0];
+                }
+            } else if (i >> 21) & 1 == 1 && (i >> 10) & 3 == 0b10 {
                 // 三同型：bits15-12 选 op（bits11-10=10）
                 match (i >> 12) & 0xF {
                     0b0010 => { if ftype == 1 { wr_d(self, rd, v_rn() + v_rm()) } else { wr_s(self, rd, s_rn() + s_rm()) } }         // FADD
