@@ -151,12 +151,12 @@ public class MainActivity extends Activity {
             int off = 0;
             while (off < 512) {
                 int n = in.read(h, off, 512 - off);
-                if (n < 0) return;
+                if (n < 0) return new int[]{entries, files};
                 off += n;
             }
             boolean allZero = true;
             for (byte x : h) if (x != 0) { allZero = false; break; }
-            if (allZero) { if (++zeroBlocks >= 2) return; continue; }
+            if (allZero) { if (++zeroBlocks >= 2) return new int[]{entries, files}; continue; }
             zeroBlocks = 0;
             String name = new String(h, 0, 100).trim();
             if (name.isEmpty()) continue;
@@ -198,7 +198,6 @@ public class MainActivity extends Activity {
             fo.close();
             skipPad(in, ((size + 511) / 512) * 512 - size);
         }
-        return new int[]{entries, files};
     }
 
     private static void skipPad(InputStream in, long n) throws Exception {
