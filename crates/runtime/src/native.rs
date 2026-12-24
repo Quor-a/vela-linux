@@ -172,7 +172,7 @@ mod a64 {
     }
 
     extern "C" fn native_sigill_body(sig: i32, info: *mut u8, uctx: *mut u8) {
-        unsafe { eprintln!("[ILL] pc={:#x} sp={:#x} x29={:#x} x8={:#x}", (((uctx as usize) + UC_MCONTEXT + MC_PC) as *const u64).read(), uc_sp(uctx), uc_reg(uctx, 29), uc_reg(uctx, 8)); }
+        unsafe { eprintln!("[ILL] pc={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x8={:#x}", (((uctx as usize) + UC_MCONTEXT + MC_PC) as *const u64).read(), uc_sp(uctx), uc_reg(uctx,0), uc_reg(uctx,1), uc_reg(uctx,2), uc_reg(uctx,8)); }
         eprintln!("[native] SIGILL arg sig={} info={:#x} uctx={:#x}", sig, info as usize, uctx as usize);
         if std::env::var("VELA_NATIVE_MIN").is_ok() {
             unsafe {
@@ -193,7 +193,7 @@ mod a64 {
             let is_svc = (insn & 0xFFE0_001F) == 0xD400_0001;
             let is_hlt = insn == 0xD44F_FE20;
             if !is_svc && !is_hlt {
-                eprintln!("[native] 非 svc SIGILL @ {:#x} insn={:#010x}", pc, insn);
+                eprintln!("[native] 非 svc SIGILL @ {:#x} insn={:#010x} x0={:#x} x1={:#x} x8={:#x}", pc, insn, uc_reg(uctx,0), uc_reg(uctx,1), uc_reg(uctx,8));
                 for i in 0..31 { eprintln!("  x{}={:#x}", i, uc_reg(uctx, i)); }
                 let sp0 = uc_sp(uctx);
                 let pr = PROC.load(Ordering::SeqCst);

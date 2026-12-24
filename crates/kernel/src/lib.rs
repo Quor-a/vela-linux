@@ -1029,7 +1029,8 @@ impl Process {
                     self.fds.insert(r, 1);
                 }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
-                    std::eprintln!("[ret] openat {} flags={:#x}={}", path, a(2), r);
+                    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    std::eprintln!("[ret] openat ptr={:#x} raw={:02x?} flags={:#x}={} errno={} hpath={}", a(1), &self.mem.read_bytes(a(1), 16), a(2), r, e, String::from_utf8_lossy(&cpath[..cpath.len().saturating_sub(1)]));
                                     }
                 r as i64
             }
@@ -1065,6 +1066,7 @@ impl Process {
                     if req > self.brk {
                         self.mem.map(old, (req & !(PAGE - 1)) - old + PAGE, 3);
                     }
+                    if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] brk req={:#x} old={:#x}", req, self.brk); }
                     // Linux 语义：成功返回新断点（可小于当前，即收缩）
                     self.brk = req;
                 }
