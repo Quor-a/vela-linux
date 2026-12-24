@@ -12,7 +12,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod a64 {
-    use std::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, Ordering};
 
     // ---------- guest VA 布局（与 kernel 常量一致） ----------
     pub const R_LOW: (u64, u64) = (0x400000, 0x3ec00000); // 非 PIE ELF 低地址 + 信号蹦床 + 哨兵
@@ -47,6 +47,30 @@ mod a64 {
     static PROC: AtomicPtr<vela_kernel::Process> = AtomicPtr::new(std::ptr::null_mut());
     static JB: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
     static EXIT: AtomicI64 = AtomicI64::new(-1);
+    static VELA_TP: AtomicU64 = AtomicU64::new(0);
+    static GUEST_TP: AtomicU64 = AtomicU64::new(0);
+    static TP_SWAPPED: AtomicI64 = AtomicI64::new(0);
+
+    fn mrs_tpidr() -> u64 { unsafe { let v: u64; core::arch::asm!("mrs {}, tpidr_el0", out(reg) v); v } }
+    fn msr_tpidr(v: u64) { unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v); } }
+    // 信号进入 guest 上下文：guest 的 tpidr_el0 覆盖了 vela 自己的 TLS 指针。
+    // handler 里的 Rust/libc 代码（errno、Rust TLS）必须用 vela 的 tp，
+    // 处理完再换回 guest 的 tp（tp 不在 ucontext 里，返回时内核不恢复）。
+    fn tp_enter() {
+        let vt = VELA_TP.load(Ordering::SeqCst);
+        if vt == 0 { return; }
+        let cur = mrs_tpidr();
+        if cur != vt {
+            if GUEST_TP.load(Ordering::SeqCst) == 0 { GUEST_TP.store(cur, Ordering::SeqCst); }
+            msr_tpidr(vt);
+            TP_SWAPPED.store(1, Ordering::SeqCst);
+        }
+    }
+    fn tp_leave() {
+        if TP_SWAPPED.swap(0, Ordering::SeqCst) == 1 {
+            msr_tpidr(GUEST_TP.load(Ordering::SeqCst));
+        }
+    }
 
     // 入场蹦床：换栈跳入 guest，永不返回（longjmp 退出）
     core::arch::global_asm!(
@@ -54,7 +78,7 @@ mod a64 {
         ".globl vela_native_enter",
         "vela_native_enter:",
         "   mov sp, x2",
-        "   mov x30, x0", // lr = 哨兵（guest 运行到此会 svc 陷入）
+        "   mov x30, x0", // lr = 哨兵（guest 运行到此会 hlt 陷入）
         "   br x1",
     );
 
@@ -94,6 +118,7 @@ mod a64 {
     extern "C" fn sigill_handler(sig: i32, info: *mut u8, uctx: *mut u8) {
         // native 模式下 guest 的 q0..q31 就是宿主 SIMD 寄存器；
         // 下面的 Rust 代码（syscall 处理/memcpy）会 clobber 它们，必须先保存后恢复。
+        tp_enter();
         let mut qbuf = [0u64; 64]; // q0..q31，每对 2xu64
         unsafe {
             core::arch::asm!(
@@ -120,6 +145,7 @@ mod a64 {
         }
         let _ = (sig, info, uctx);
         native_sigill_body(sig, info, uctx);
+        tp_leave();
         unsafe {
             core::arch::asm!(
                 "ldp q0, q1, [{0}], #32",
@@ -168,11 +194,38 @@ mod a64 {
             let is_hlt = insn == 0xD44F_FE20;
             if !is_svc && !is_hlt {
                 eprintln!("[native] 非 svc SIGILL @ {:#x} insn={:#010x}", pc, insn);
+                for i in 0..31 { eprintln!("  x{}={:#x}", i, uc_reg(uctx, i)); }
+                let sp0 = uc_sp(uctx);
+                let pr = PROC.load(Ordering::SeqCst);
+                if !pr.is_null() {
+                    for k in 0..24u64 {
+                        let b = (*pr).mem.read_bytes(sp0 + k * 8, 8);
+                        let w = u64::from_le_bytes(b.try_into().unwrap());
+                        if w != 0 { eprintln!("  T+{} @{:x} = {:#x}", k, sp0 + k * 8, w); }
+                    }
+                }
                 EXIT.store(-100, Ordering::SeqCst);
                 longjmp(JB.load(Ordering::SeqCst), 1);
             }
             let imm = if is_svc { insn >> 5 & 0xffff } else { 0 };
             if imm == SVC_SENTINEL_IMM || (is_hlt && pc == SENTINEL) {
+                if std::env::var("VELA_NATIVE_SENTDUMP").is_ok() {
+                    for i in 0..31 { eprintln!("  x{}={:#x}", i, uc_reg(uctx, i)); }
+                    let sp0 = uc_sp(uctx);
+                    let pr = PROC.load(Ordering::SeqCst);
+                    if !pr.is_null() {
+                        for k in 0..40u64 {
+                            let b = (*pr).mem.read_bytes(sp0 + k * 8, 8);
+                            let w = u64::from_le_bytes(b.try_into().unwrap());
+                            if w != 0 { eprintln!("  T+{} @{:x} = {:#x}", k, sp0 + k * 8, w); }
+                        }
+                        for a in [0x490230u64, 0x492208, 0x492218, 0x492220, 0x492228, 0x492230] {
+                            let b = (*pr).mem.read_bytes(a, 8);
+                            let w = u64::from_le_bytes(b.try_into().unwrap());
+                            eprintln!("  M@{:#x} = {:#x}", a, w);
+                        }
+                    }
+                }
                 longjmp(JB.load(Ordering::SeqCst), 1);
             }
             let p = PROC.load(Ordering::SeqCst);
@@ -273,15 +326,18 @@ mod a64 {
             let gsp = proc.stack_top;
                         eprintln!("[native] entry={:#x} sp={:#x} 哨兵={:#x} 拍平页数={}", entry, gsp, SENTINEL, pages.len());
             eprintln!("[native] entry insn={:#010x} 栈顶={:#018x}", (entry as *const u32).read_unaligned(), (gsp as *const u64).read_unaligned());
+            VELA_TP.store(mrs_tpidr(), Ordering::SeqCst); // guest 跑之前记录 vela 自己的 tp
             if setjmp(jb.as_mut_ptr()) == 0 {
                 core::arch::asm!(
                     "bl vela_native_enter",
-                    in("x0") SENTINEL,
+                    in("x0") 0u64, // 必须为 0：crt _start 会把 x0 当 rtld_fini 注册进 atexit！
                     in("x1") entry,
                     in("x2") gsp,
                     options(nostack)
                 );
             }
+            // longjmp 回到 vela 上下文：tp 可能仍是 guest 的，切回 vela 的再走 libc 清理
+            if GUEST_TP.load(Ordering::SeqCst) != 0 { msr_tpidr(VELA_TP.load(Ordering::SeqCst)); }
             EXIT.load(Ordering::SeqCst)
         }
     }

@@ -818,6 +818,12 @@ impl Process {
             }
             match num {
             SYS_EXIT_GROUP => {
+                if std::env::var("VELA_SYSTRACE").is_ok() {
+                    for a in [0x492220u64, 0x492228, 0x48dd68] {
+                        let b = self.mem.read_bytes(a, 8);
+                        std::eprintln!("[exitdump] @{:#x} = {:#x}", a, u64::from_le_bytes(b.try_into().unwrap()));
+                    }
+                }
                 let c0 = a(0) as i64;
                 cpu.exit_code = Some(c0);
                 if std::env::var("VELA_SYSTRACE").is_ok() {
@@ -1176,7 +1182,8 @@ impl Process {
             }
             SYS_RT_SIGRETURN => self.sigreturn(cpu),
             SYS_IOCTL => {
-                if (unsafe { isatty(a(0) as i32) }) == 1 { 0 } else { ENOTTY }
+                // 错误必须返回负数：guest 侧 glibc 靠 x0 < -4095 判错，正数会被当成成功
+                if (unsafe { isatty(a(0) as i32) }) == 1 { 0 } else { -(ENOTTY as i64) }
             }
             SYS_GETPID => self.pid as i64,
             SYS_GETTID => if cpu.tid != 0 { cpu.tid as i64 } else { self.pid as i64 },
@@ -1279,6 +1286,7 @@ impl Process {
                             return 0;
                         }
                         let cur = u32::from_le_bytes(self.mem.read_bytes(uaddr, 4).try_into().unwrap());
+                        if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] futex op={} addr={:#x} val={:#x} cur={:#x} -> {}", op, uaddr, a(2), cur, if cur != a(2) as u32 {-11} else {0}); }
                         if cur != a(2) as u32 {
                             return -11; // EAGAIN
                         }
@@ -1288,6 +1296,7 @@ impl Process {
                     }
                     // WAKE / WAKE_BITSET
                     1 | 10 => {
+                        if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] futex op={} addr={:#x} val={} cur={:#x} -> WAKE", op, uaddr, a(2), u32::from_le_bytes(self.mem.read_bytes(uaddr,4).try_into().unwrap())); }
                         let n = a(2) as usize;
                         let mut woke = 0;
                         if let Some(q) = self.futexes.get_mut(&uaddr) {
@@ -1393,6 +1402,7 @@ impl Process {
                 }
                 let g = stat_host_to_guest(&h);
                 self.mem.write_bytes(addr, &g);
+                if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] fstat fd={} r={} dev={} ino={:#x} mode={:#o}", fd, r, g[0], u64::from_le_bytes(g[8..16].try_into().unwrap()), u64::from_le_bytes(g[16..24].try_into().unwrap())); }
                 0
             }
             SYS_READLINKAT => {
