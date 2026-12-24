@@ -17,6 +17,8 @@
 #include <dirent.h>
 
 #define MAXLINE 4096
+static int bi_alias(char **a, int n);
+static int bi_unalias(char **a, int n);
 #define MAXARGS 64
 #define MAXJOBS 64
 
@@ -248,6 +250,7 @@ static int bi_false(char **a, int n) { return 1; }
 
 struct builtin { const char *name; int (*fn)(char**, int); };
 static const struct builtin g_bis[] = {
+    {"alias", bi_alias}, {"unalias", bi_unalias},
     {"cd", bi_cd}, {"pwd", bi_pwd}, {"echo", bi_echo}, {"export", bi_export},
     {"env", bi_env}, {"which", bi_which}, {"history", bi_history},
     {"jobs", bi_jobs}, {"wait", bi_wait}, {"kill", bi_kill},
@@ -393,6 +396,42 @@ static void hist_add(const char *l) {
     if (g_nhist < 512) g_hist[g_nhist++] = strdup(l);
 }
 
+/* ---------- alias ---------- */
+#define MAXALIAS 64
+static struct { char name[64]; char value[MAXLINE]; } g_alias[MAXALIAS];
+static int g_nalias = 0;
+static int bi_alias(char **a, int n) {
+    if (n == 1) { for (int i = 0; i < g_nalias; i++) printf("alias %s='%s'\n", g_alias[i].name, g_alias[i].value); return 0; }
+    for (int i = 1; i < n; i++) {
+        char *eq = strchr(a[i], '=');
+        if (!eq) { for (int j = 0; j < g_nalias; j++) if (!strcmp(g_alias[j].name, a[i])) printf("alias %s='%s'\n", g_alias[j].name, g_alias[j].value); continue; }
+        *eq = 0;
+        char *val = eq + 1;
+        size_t vl = strlen(val);
+        if (vl >= 2 && ((val[0]=='\'' && val[vl-1]=='\'') || (val[0]=='"' && val[vl-1]=='"'))) { val[vl-1]=0; val++; }
+        int found = -1;
+        for (int j = 0; j < g_nalias; j++) if (!strcmp(g_alias[j].name, a[i])) { found = j; break; }
+        if (found >= 0) strncpy(g_alias[found].value, val, MAXLINE-1);
+        else if (g_nalias < MAXALIAS) {
+            strncpy(g_alias[g_nalias].name, a[i], 63);
+            strncpy(g_alias[g_nalias].value, val, MAXLINE-1);
+            g_nalias++;
+        }
+    }
+    return 0;
+}
+static int bi_unalias(char **a, int n) {
+    for (int i = 1; i < n; i++)
+        for (int j = 0; j < g_nalias; j++)
+            if (!strcmp(g_alias[j].name, a[i])) { memmove(&g_alias[j], &g_alias[j+1], (g_nalias-j-1)*sizeof(g_alias[0])); g_nalias--; break; }
+    return 0;
+}
+static char *alias_expand_word(char *w) {
+    for (int i = 0; i < g_nalias; i++)
+        if (!strcmp(g_alias[i].name, w)) return strdup(g_alias[i].value);
+    return NULL;
+}
+
 /* ---------- TAB 补全：列出 PATH 命令或目录候选 ---------- */
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char**)a, *(char**)b); }
 static void try_complete(const char *line) {
@@ -480,6 +519,19 @@ static void repl(void) {
         if (ntok == 1 && strchr(toks[0], '=') && toks[0][0] != '=') {
             char *eq = strchr(toks[0], '=');
             *eq = 0; var_set(toks[0], eq + 1); free(toks); continue;
+        }
+        {
+            char *ax = alias_expand_word(toks[0]);
+            if (ax) {
+                char **nt = malloc(sizeof(char*) * (MAXARGS * 4)); int nn = 0;
+                char *p = strtok(ax, " \t");
+                while (p && nn < MAXARGS * 4 - ntok - 1) { nt[nn++] = strdup(p); p = strtok(NULL, " \t"); }
+                for (int i = 1; i < ntok; i++) nt[nn++] = toks[i];
+                for (int i = 0; i < ntok; i++) if (i > 0) ; else free(toks[i]);
+                free(toks);
+                free(ax);
+                toks = nt; ntok = nn;
+            }
         }
         g_status = exec_pipeline(toks, ntok, 0);
         free(toks);
