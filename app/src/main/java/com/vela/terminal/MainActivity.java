@@ -89,7 +89,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.11";
+        String ver = "v0.9.12";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -175,10 +175,22 @@ public class MainActivity extends Activity {
                 new File(dest, name).mkdirs();
                 continue;
             }
-            if (type != '0' && type != '7') { // symlink/hardlink/其它：跳过内容
+            if (type == '2') { // symlink：真正创建（busybox applet 全靠它）
+                String link = new String(h, 157, 100).trim();
+                File out = new File(dest, name);
+                File p = out.getParentFile();
+                if (p != null) p.mkdirs();
+                out.delete();
+                try { android.system.Os.symlink(link, out.getAbsolutePath()); } catch (Throwable t) { files--; }
+                skipPad(in, size);
+                skipPad(in, ((size + 511) / 512) * 512 - size);
+                continue;
+            }
+            if (type != '0' && type != '7') { // hardlink/其它：跳过内容
                 File p = new File(dest, name).getParentFile();
                 if (p != null) p.mkdirs();
                 skipPad(in, size);
+                skipPad(in, ((size + 511) / 512) * 512 - size);
                 continue;
             }
             File out = new File(dest, name);
@@ -249,9 +261,9 @@ public class MainActivity extends Activity {
                 boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
                 kind = "ELF " + lv.length() + "B";
             }
-            s.localNote("[VelaTerminal v0.9.11 | libvela " + kind + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.12 | libvela " + kind + " | " + bootStat + "]");
         } catch (Exception e) {
-            s.localNote("[VelaTerminal v0.9.11 | libvela info err: " + e + " | " + bootStat + "]");
+            s.localNote("[VelaTerminal v0.9.12 | libvela info err: " + e + " | " + bootStat + "]");
         }
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
