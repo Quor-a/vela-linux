@@ -95,7 +95,6 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn pipe(fds: *mut i32) -> i32;
-    fn __errno_location() -> *mut i32;
     fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
 }
 
@@ -862,7 +861,7 @@ impl Process {
                 let fd = a(0) as i32;
                 let buf = self.mem.read_bytes(a(1), a(2) as usize);
                 let r = (unsafe { write(fd, buf.as_ptr(), buf.len()) }) as i64;
-                let werr = unsafe { *__errno_location() };
+                let werr = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if r == -1 && werr == 11 && self.pipes.contains(&fd) {
                     cpu.blocked = true;
                     return 0;
@@ -896,7 +895,7 @@ impl Process {
                 if r > 0 {
                     self.mem.write_bytes(a(1), &buf[..r as usize]);
                 }
-                let err = unsafe { *__errno_location() };
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[read] fd={} len={} r={} ispipe={} errno={}", fd, len, r, self.pipes.contains(&fd), err);
                 }
@@ -1324,14 +1323,26 @@ impl Process {
     }
 }
 
+// getrandom(3) 在 bionic(Android) 不存在，改用 getrandom(2) syscall，失败回退 /dev/urandom
+fn fill_random(buf: &mut [u8]) {
+    let r = unsafe { getrandom(buf.as_mut_ptr(), buf.len(), 0) };
+    if r == buf.len() as isize {
+        return;
+    }
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(buf);
+    }
+}
+
 fn rand_bytes() -> [u8; 16] {
     let mut b = [0u8; 16];
-    unsafe { getrandom(b.as_mut_ptr(), 16, 0) };
+    fill_random(&mut b);
     b
 }
 
 fn rand_bytes_n(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
-    unsafe { getrandom(b.as_mut_ptr(), n, 0) };
+    fill_random(&mut b);
     b
 }
