@@ -1,0 +1,125 @@
+#!/bin/sh
+# vpkg - Vela 包管理器（Termux 风格）
+# 包安装到 /data/pkgs/<name>/，bin/ 可执行文件链接到 /usr/bin
+REPO_URL="${VPKG_REPO:-https://raw.githubusercontent.com/Quor-a/vela-linux/pkg-repo}"
+PKGS=/data/pkgs
+IDX=/var/vpkg/index.json
+WGET="wget -q -O"
+
+mkdir -p /data/pkgs /var/vpkg /usr/bin 2>/dev/null
+
+usage() {
+    echo "vpkg - Vela 包管理器"
+    echo "用法: vpkg <命令> [参数]"
+    echo "  update          更新包索引"
+    echo "  install <pkg>   安装包"
+    echo "  remove  <pkg>   卸载包"
+    echo "  list            已安装包"
+    echo "  search <词>     搜索"
+    echo "  info    <pkg>   包详情"
+}
+
+fetch() { # fetch <url> <out>
+    $WGET "$2" "$1" 2>/dev/null && return 0
+    # 备用：busybox wget 默认
+    wget -q -O "$2" "$1" 2>/dev/null && return 0
+    return 1
+}
+
+do_update() {
+    echo "更新包索引..."
+    if fetch "$REPO_URL/index.json" "$IDX"; then
+        echo "索引已更新："
+        n=$(grep -o '"name"' "$IDX" | wc -l)
+        echo "  可用包: $n"
+        return 0
+    fi
+    echo "更新失败：无法访问 $REPO_URL/index.json"
+    return 1
+}
+
+pkg_field() { # pkg_field <name> <field>
+    # index.json 无 jq，用 sed 粗提取同包块内字段
+    awk -v pkg="$1" -v f="\"$2\"" '
+        BEGIN{RS="{"; FS="\""}
+        $0 ~ "\""pkg"\"" {
+            for(i=1;i<=NF;i++) if($i==f){ v=$(i+2); gsub(/[",]/,"",v); gsub(/^ *| *$/,"",v); print v; exit }
+        }' "$IDX"
+}
+
+do_install() {
+    [ -f "$IDX" ] || { echo "请先运行 vpkg update"; return 1; }
+    p="$1"; [ -z "$p" ] && { echo "用法: vpkg install <pkg>"; return 1; }
+    ver=$(pkg_field "$p" version)
+    fn=$(pkg_field "$p" file)
+    [ -z "$fn" ] && fn="$p-$ver.tar.gz"
+    if [ -d "$PKGS/$p" ]; then echo "已安装 $p $(cat $PKGS/$p/.version 2>/dev/null)"; return 0; fi
+    echo "安装 $p ($ver)..."
+    mkdir -p /tmp/vpkg
+    if ! fetch "$REPO_URL/$fn" "/tmp/vpkg/$fn"; then
+        echo "下载失败: $REPO_URL/$fn"; return 1
+    fi
+    mkdir -p "$PKGS/$p"
+    if ! tar xzf "/tmp/vpkg/$fn" -C "$PKGS/$p"; then
+        echo "解包失败"; rm -rf "$PKGS/$p"; return 1
+    fi
+    echo "$ver" > "$PKGS/$p/.version"
+    # bin 链接到 /usr/bin
+    if [ -d "$PKGS/$p/bin" ]; then
+        for f in "$PKGS/$p/bin"/*; do
+            [ -f "$f" ] || continue
+            b=$(basename "$f")
+            ln -sf "$f" "/usr/bin/$b" 2>/dev/null
+        done
+    fi
+    # lib 位置记录（由 ld 在运行时 --library-path 处理或放进默认搜索）
+    echo "安装完成: $p $ver"
+    return 0
+}
+
+do_remove() {
+    p="$1"; [ -z "$p" ] && { echo "用法: vpkg remove <pkg>"; return 1; }
+    [ -d "$PKGS/$p" ] || { echo "未安装: $p"; return 1; }
+    if [ -d "$PKGS/$p/bin" ]; then
+        for f in "$PKGS/$p/bin"/*; do
+            b=$(basename "$f"); [ -L "/usr/bin/$b" ] && rm -f "/usr/bin/$b"
+        done
+    fi
+    rm -rf "$PKGS/$p"
+    echo "已卸载: $p"
+}
+
+do_list() {
+    found=0
+    for d in "$PKGS"/*/; do
+        [ -d "$d" ] || continue
+        p=$(basename "$d")
+        echo "$p $(cat "$d/.version" 2>/dev/null)"
+        found=1
+    done
+    [ "$found" = 0 ] && echo "(无已安装包)"
+}
+
+do_search() {
+    [ -f "$IDX" ] || { echo "请先运行 vpkg update"; return 1; }
+    q="$1"
+    grep -o '{[^{}]*}' "$IDX" | while read -r blk; do
+        echo "$blk" | grep -qi "$q" && echo "$blk" | sed 's/[{}]//g' | head -c 200 && echo ""
+    done
+}
+
+do_info() {
+    p="$1"; [ -f "$IDX" ] || { echo "请先 vpkg update"; return 1; }
+    grep -o "{[^{}]*\"name\"[^{}]*\"$p\"[^{}]*}" "$IDX" | tr ',' '\n'
+}
+
+case "$1" in
+    update) do_update ;;
+    install|add) shift; do_install "$1" ;;
+    remove|uninstall|rm) shift; do_remove "$1" ;;
+    list|ls) do_list ;;
+    search) shift; do_search "$1" ;;
+    info) shift; do_info "$1" ;;
+    ""|-h|--help|help) usage ;;
+    *) echo "未知命令: $1"; usage; exit 1 ;;
+esac

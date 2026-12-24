@@ -1,0 +1,64 @@
+#!/bin/sh
+# distro - 部署/运行其他 Linux 发行版（musl loader 直启）
+# 发行版装在 /data/distro/<name>/，通过其自带 ld.so 启动
+DIRS=/data/distro
+mkdir -p "$DIRS" 2>/dev/null
+
+usage() {
+    echo "distro - 发行版部署"
+    echo "用法:"
+    echo "  distro install alpine   安装 Alpine Linux（约 3.5MB）"
+    echo "  distro list             已安装发行版"
+    echo "  distro run <name> [cmd] 进入发行版 shell（或执行命令）"
+    echo "  distro remove <name>    卸载"
+}
+
+do_install() {
+    name="$1"
+    case "$name" in
+        alpine)
+            url="https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/aarch64/alpine-minirootfs-3.20.3-aarch64.tar.gz"
+            ;;
+        *) echo "暂不支持: $name（当前支持: alpine）"; return 1 ;;
+    esac
+    [ -d "$DIRS/$name" ] && { echo "已安装: $name"; return 0; }
+    echo "下载 $name ..."
+    mkdir -p /tmp/vdistro "$DIRS/$name"
+    wget -O /tmp/vdistro/$name.tar.gz "$url" || { echo "下载失败: $url"; return 1; }
+    tar xzf /tmp/vdistro/$name.tar.gz -C "$DIRS/$name" || { echo "解包失败"; rm -rf "$DIRS/$name"; return 1; }
+    rm -f /tmp/vdistro/$name.tar.gz
+    echo "安装完成: $DIRS/$name"
+    echo "进入: distro run $name"
+}
+
+do_run() {
+    name="$1"; shift
+    root="$DIRS/$name"
+    [ -d "$root" ] || { echo "未安装: $name（先 distro install $name）"; return 1; }
+    # 找该发行版的动态 loader
+    loader=""
+    for ld in "$root"/lib/ld-musl-aarch64.so.1 "$root"/lib/ld-linux-aarch64.so.1 "$root"/usr/lib/ld-musl-aarch64.so.1; do
+        [ -f "$ld" ] && loader="$ld" && break
+    done
+    [ -z "$loader" ] && { echo "找不到 $name 的动态 loader"; return 1; }
+    cmd="/bin/sh"
+    [ -n "$1" ] && cmd="$1"
+    exec "$loader" "$cmd"
+}
+
+case "$1" in
+    install) shift; do_install "$1" ;;
+    list|ls)
+        found=0
+        for d in "$DIRS"/*/; do
+            [ -d "$d" ] || continue
+            echo "$(basename $d)  ($(du -sh "$d" 2>/dev/null | cut -f1))"
+            found=1
+        done
+        [ "$found" = 0 ] && echo "(无已安装发行版)"
+        ;;
+    run) shift; do_run "$@" ;;
+    remove|rm) shift; rm -rf "$DIRS/$1" && echo "已卸载: $1" ;;
+    ""|-h|--help|help) usage ;;
+    *) echo "未知命令: $1"; usage; exit 1 ;;
+esac
