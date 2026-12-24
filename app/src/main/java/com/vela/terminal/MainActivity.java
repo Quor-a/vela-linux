@@ -82,34 +82,54 @@ public class MainActivity extends Activity {
     }
 
     /** 解压 assets/rootfs.tar.gz 到 filesDir/rootfs（版本标记，升级重解压） */
+    private String bootStat = "";
+
     private void bootstrap() {
         File files = getFilesDir();
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.8";
+        String ver = "v0.9.9";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
             if (!marker.exists() || !ver.equals(new String(readAll(new FileInputStream(marker)), "UTF-8"))) need = true;
         } catch (Exception e) { need = true; }
         if (need) {
+            // 残缺 rootfs（上次解压静默失败）强制重来
+            File vshF = new File(rootfsDir, "bin/vsh");
+            if (!vshF.exists()) {
+                deleteR(new File(rootfsDir));
+                marker.delete();
+            }
+        }
+        if (need) {
             try {
                 InputStream in = getAssets().open("rootfs.tar.gz");
                 java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(in, 65536);
-                untar(gz, files);
+                int[] stat = untar(gz, files);
                 gz.close();
+                File vshF = new File(rootfsDir, "bin/vsh");
+                if (!vshF.exists()) throw new RuntimeException("解压完成但 rootfs/bin/vsh 不存在（entries=" + stat[0] + " files=" + stat[1] + "）");
                 writeAll(marker, ver.getBytes("UTF-8"));
                 chmodR(new File(rootfsDir));
                 File b = new File(binDir, "libvela.so");
                 if (b.exists()) b.setExecutable(true, false);
+                bootStat = "rootfs 解压 OK entries=" + stat[0] + " files=" + stat[1];
             } catch (Exception e) {
-                new AlertDialog.Builder(this)
-                    .setTitle("初始化失败")
-                    .setMessage(String.valueOf(e))
-                    .setPositiveButton("确定", null).show();
+                bootStat = "rootfs 解压失败: " + e;
+                marker.delete();
             }
+        } else {
+            bootStat = "rootfs 复用";
         }
+    }
+
+    private static void deleteR(File f) {
+        if (f == null || !f.exists()) return;
+        File[] ch = f.listFiles();
+        if (ch != null) for (File c : ch) deleteR(c);
+        f.delete();
     }
 
     private static byte[] readAll(InputStream in) throws Exception {
@@ -123,7 +143,8 @@ public class MainActivity extends Activity {
     }
 
     /** 极简 ustar 解包（普通文件/目录；symlink 忽略——rootfs 自含无链接依赖） */
-    private void untar(InputStream in, File dest) throws Exception {
+    private int[] untar(InputStream in, File dest) throws Exception {
+        int entries=0, files=0;
         byte[] h = new byte[512];
         int zeroBlocks = 0;
         while (true) {
@@ -139,6 +160,7 @@ public class MainActivity extends Activity {
             zeroBlocks = 0;
             String name = new String(h, 0, 100).trim();
             if (name.isEmpty()) continue;
+            entries++;
             if (h[257] == 'u' && h[258] == 's') { // ustar magic
                 String prefix = new String(h, 345, 155).trim();
                 if (!prefix.isEmpty()) name = prefix + "/" + name;
@@ -162,6 +184,7 @@ public class MainActivity extends Activity {
             File out = new File(dest, name);
             File parent = out.getParentFile();
             if (parent != null) parent.mkdirs();
+            files++;
             FileOutputStream fo = new FileOutputStream(out);
             byte[] buf = new byte[65536];
             long left = size;
@@ -175,6 +198,7 @@ public class MainActivity extends Activity {
             fo.close();
             skipPad(in, ((size + 511) / 512) * 512 - size);
         }
+        return new int[]{entries, files};
     }
 
     private static void skipPad(InputStream in, long n) throws Exception {
@@ -220,9 +244,9 @@ public class MainActivity extends Activity {
                 boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
                 kind = "ELF " + lv.length() + "B";
             }
-            s.localNote("[VelaTerminal v0.9.8 | libvela " + kind + "]");
+            s.localNote("[VelaTerminal v0.9.9 | libvela " + kind + " | " + bootStat + "]");
         } catch (Exception e) {
-            s.localNote("[VelaTerminal v0.9.8 | libvela info err: " + e + "]");
+            s.localNote("[VelaTerminal v0.9.9 | libvela info err: " + e + " | " + bootStat + "]");
         }
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
