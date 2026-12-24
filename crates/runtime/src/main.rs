@@ -41,12 +41,14 @@ fn snap_cpu(s: &vela_kernel::ForkSnap) -> vela_cpu::Cpu {
 }
 
 fn main() {
+    let dbg = std::env::var("VELA_DEBUG").is_ok();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: vela <aarch64-elf> [args...]   (VELA_ROOTFS=<dir> 跑发行版)");
         std::process::exit(2);
     }
-    let elf = fs::read(&args[1]).expect("read ELF");
+    if dbg { eprintln!("[vela] rootfs={:?} guest={:?}", std::env::var("VELA_ROOTFS").unwrap_or_default(), args[1]); }
+    let elf = fs::read(&args[1]).unwrap_or_else(|e| { eprintln!("[vela] read ELF {} failed: {}", args[1], e); std::process::exit(3); });
     let guest_argv: Vec<String> = args[1..].to_vec();
 
     let root = std::env::var("VELA_ROOTFS")
