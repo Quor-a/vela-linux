@@ -8,7 +8,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
+
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -24,7 +24,7 @@ public class MainActivity extends Activity {
     private HorizontalScrollView tabScroll;
     private final ArrayList<VelSession> sessions = new ArrayList<>();
     private int current = -1;
-    private Button ctrlBtn;
+    private android.widget.TextView ctrlBtn;
     private boolean ctrlOn = false;
     private String rootfsDir;
     private String binDir;
@@ -37,37 +37,34 @@ public class MainActivity extends Activity {
         // 首次启动：解压 rootfs
         bootstrap();
 
+        float dp = getResources().getDisplayMetrics().density;
+
         // 顶部标签栏
         tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding((int) (4 * dp), 0, (int) (4 * dp), 0);
         tabScroll = new HorizontalScrollView(this);
         tabScroll.setHorizontalScrollBarEnabled(false);
+        tabScroll.setBackgroundColor(0xFF161B22);
         tabScroll.addView(tabBar, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, (int) (40 * getResources().getDisplayMetrics().density)));
+            ViewGroup.LayoutParams.WRAP_CONTENT, (int) (38 * dp)));
 
         // 快捷键行
         LinearLayout keys = new LinearLayout(this);
         keys.setOrientation(LinearLayout.HORIZONTAL);
-        String[] k = {"ESC", "TAB", "CTRL", "UP", "DOWN", "LEFT", "RIGHT", "|", "-", "HOME", "END"};
+        keys.setPadding((int) (4 * dp), (int) (4 * dp), (int) (4 * dp), (int) (6 * dp));
+        keys.setBackgroundColor(0xFF161B22);
+        String[] k = {"ESC", "TAB", "CTRL", "↑", "↓", "←", "→", "|", "~", "HOME", "END"};
         for (final String kk : k) {
-            Button b = new Button(this);
-            b.setText(kk);
-            b.setAllCaps(false);
-            b.setTextSize(10);
-            b.setPadding(4, 0, 4, 0);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            b.setLayoutParams(lp);
-            b.setOnClickListener(v -> handleKey(kk, b));
-            keys.addView(b);
-            if (kk.equals("CTRL")) ctrlBtn = b;
+            keys.addView(makeKey(kk, (int) (34 * dp)));
+            if (kk.equals("CTRL")) ctrlBtn = keyBtn;
         }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#101010"));
+        root.setBackgroundColor(0xFF0D1117);
         root.addView(tabScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, (int) (44 * getResources().getDisplayMetrics().density)));
+            ViewGroup.LayoutParams.MATCH_PARENT, (int) (38 * dp)));
         root.addView(term, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(keys, new LinearLayout.LayoutParams(
@@ -90,7 +87,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.0";
+        String ver = "v0.9.3";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -230,28 +227,66 @@ public class MainActivity extends Activity {
         refreshTabs();
     }
 
+    /** 扁平胶囊按键（去系统 Button 立体默认样式） */
+    private android.widget.TextView keyBtn;
+
+    private android.widget.TextView makeKey(String label, int h) {
+        android.widget.TextView b = new android.widget.TextView(this);
+        b.setText(label);
+        b.setTextSize(12);
+        b.setTextColor(0xFFC9D1D9);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding((int) (10 * getResources().getDisplayMetrics().density), 0,
+                     (int) (10 * getResources().getDisplayMetrics().density), 0);
+        android.graphics.drawable.GradientDrawable bg =
+            new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xFF21262D);
+        bg.setCornerRadius(6 * getResources().getDisplayMetrics().density);
+        b.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, h, 1f);
+        lp.setMargins((int) (2 * getResources().getDisplayMetrics().density), 0,
+                      (int) (2 * getResources().getDisplayMetrics().density), 0);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(v -> handleKey(label, b));
+        keyBtn = b;
+        return b;
+    }
+
+    /** 标签胶囊：当前项高亮指示条 */
+    private android.widget.TextView makeTab(String label, boolean active, View.OnClickListener oc) {
+        android.widget.TextView b = new android.widget.TextView(this);
+        b.setText(label);
+        b.setTextSize(12);
+        b.setTypeface(b.getTypeface(), active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        b.setTextColor(active ? 0xFF58A6FF : 0xFF8B949E);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding((int) (12 * getResources().getDisplayMetrics().density), 0,
+                     (int) (12 * getResources().getDisplayMetrics().density), 0);
+        android.graphics.drawable.GradientDrawable bg =
+            new android.graphics.drawable.GradientDrawable();
+        bg.setColor(active ? 0xFF21262D : 0x00000000);
+        bg.setCornerRadius(6 * getResources().getDisplayMetrics().density);
+        b.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        lp.setMargins((int) (2 * getResources().getDisplayMetrics().density), (int) (3 * getResources().getDisplayMetrics().density),
+                      (int) (2 * getResources().getDisplayMetrics().density), (int) (3 * getResources().getDisplayMetrics().density));
+        b.setLayoutParams(lp);
+        b.setOnClickListener(oc);
+        return b;
+    }
+
     private void refreshTabs() {
         tabBar.removeAllViews();
-        Button addTab = new Button(this);
-        addTab.setText("+");
-        addTab.setTextSize(12);
-        addTab.setOnClickListener(v -> newSession());
-        tabBar.addView(addTab, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        tabBar.addView(makeTab("＋", false, v -> newSession()));
         for (int i = 0; i < sessions.size(); i++) {
             final int idx = i;
-            Button b = new Button(this);
-            b.setText(i == current ? "[" + (i + 1) + "]" : String.valueOf(i + 1));
-            b.setTextSize(12);
-            b.setPadding(8, 0, 8, 0);
-            b.setOnClickListener(v -> switchTo(idx));
-            tabBar.addView(b, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            tabBar.addView(makeTab(String.valueOf(i + 1), i == current, v -> switchTo(idx)));
         }
         tabScroll.post(() -> tabScroll.fullScroll(HorizontalScrollView.FOCUS_RIGHT));
     }
 
-    private void handleKey(String k, Button btn) {
+    private void handleKey(String k, android.widget.TextView btn) {
         if (sessions.isEmpty() || current < 0) return;
         VelSession session = sessions.get(current);
         switch (k) {
@@ -260,16 +295,16 @@ public class MainActivity extends Activity {
             case "CTRL":
                 ctrlOn = !ctrlOn;
                 if (term.editor != null) term.editor.ctrlNext = ctrlOn;
-                btn.setText(ctrlOn ? "CTRL*" : "CTRL");
+                btn.setTextColor(ctrlOn ? 0xFF3FB950 : 0xFFC9D1D9);
                 return;
-            case "UP": session.write("\u001b[A"); break;
-            case "DOWN": session.write("\u001b[B"); break;
-            case "LEFT": session.write("\u001b[D"); break;
-            case "RIGHT": session.write("\u001b[C"); break;
+            case "↑": session.write("\u001b[A"); break;
+            case "↓": session.write("\u001b[B"); break;
+            case "←": session.write("\u001b[D"); break;
+            case "→": session.write("\u001b[C"); break;
             case "HOME": session.write("\u001b[H"); break;
             case "END": session.write("\u001b[F"); break;
             case "|": session.write("|"); break;
-            case "-": session.write("-"); break;
+            case "~": session.write("~"); break;
         }
         term.invalidate();
     }

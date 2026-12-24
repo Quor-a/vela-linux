@@ -8,7 +8,7 @@ package com.vela.terminal;
  * 备用屏：固定 rows，无历史。
  */
 public class TermScreen {
-    public static int DEFAULT_FG = 0xE6E6E6, DEFAULT_BG = 0x101010;
+    public static int DEFAULT_FG = 0xC9D1D9, DEFAULT_BG = 0x0D1117;
     public static boolean lightTheme = false;
     public static final int[] PALETTE = {
         0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
