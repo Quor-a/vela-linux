@@ -15,8 +15,10 @@ public class VelSession {
     private Listener listener;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
 
-    public VelSession(String[] cmd, String cwd, String[] env, Listener l) {
+    public VelSession(String[] cmd, String cwd, String[] env, Listener l) { this(cmd, cwd, env, l, null); }
+    public VelSession(String[] cmd, String cwd, String[] env, Listener l, String initNote) {
         this.listener = l;
+        if (initNote != null) synchronized (lock) { queue.add((initNote + "\r\n").getBytes()); }
         screen = new TermScreen(80, 24);
         parser = new AnsiParser(screen, () -> {}, t -> {});
         parser.setReply(this::write);

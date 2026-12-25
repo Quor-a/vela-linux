@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.14";
+        String ver = "v0.9.15";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -253,21 +253,15 @@ public class MainActivity extends Activity {
             "TERM=xterm-256color",
             "SHELL=/bin/vsh",
         };
-        VelSession s = new VelSession(cmd, getFilesDir().getAbsolutePath(), env, null);
-        // 启动横幅：版本 + libvela 大小/类型，屏幕自证装的哪版
+        // 启动横幅：版本 + libvela 大小 + rootfs 状态（构造前算好，随队列先于进程输出）
+        String banner;
         try {
             File lv = new File(ndir, "libvela.so");
-            byte[] hdr = new byte[20];
-            String kind = "?";
-            try (InputStream is = new FileInputStream(lv)) {
-                is.read(hdr);
-                boolean muslStatic = new String(hdr, 0, 20, "ISO-8859-1").contains("ELF") && lv.length() > 9000000;
-                kind = "ELF " + lv.length() + "B";
-            }
-            s.localNote("[VelaTerminal v0.9.14 | libvela " + kind + " | " + bootStat + "]");
+            banner = "[VelaTerminal v0.9.15 | libvela " + lv.length() + "B | " + bootStat + "]";
         } catch (Exception e) {
-            s.localNote("[VelaTerminal v0.9.14 | libvela info err: " + e + " | " + bootStat + "]");
+            banner = "[VelaTerminal v0.9.15 | libvela info err: " + e + " | " + bootStat + "]";
         }
+        VelSession s = new VelSession(cmd, getFilesDir().getAbsolutePath(), env, null, banner);
         final VelSession fs = s;
         s.setListener(() -> runOnUiThread(() -> {
             fs.drain();
@@ -294,6 +288,7 @@ public class MainActivity extends Activity {
         android.widget.TextView b = new android.widget.TextView(this);
         b.setText(label);
         b.setTextSize(12);
+        b.setSingleLine(true);
         b.setTextColor(0xFFC9D1D9);
         b.setGravity(Gravity.CENTER);
         b.setPadding((int) (10 * getResources().getDisplayMetrics().density), 0,
@@ -303,9 +298,9 @@ public class MainActivity extends Activity {
         bg.setColor(0xFF21262D);
         bg.setCornerRadius(6 * getResources().getDisplayMetrics().density);
         b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, h, 1f);
-        lp.setMargins((int) (2 * getResources().getDisplayMetrics().density), 0,
-                      (int) (2 * getResources().getDisplayMetrics().density), 0);
+        float dp = getResources().getDisplayMetrics().density;
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (52 * dp), h);
+        lp.setMargins((int) (2 * dp), 0, (int) (2 * dp), 0);
         b.setLayoutParams(lp);
         b.setOnClickListener(v -> handleKey(label, b));
         keyBtn = b;
