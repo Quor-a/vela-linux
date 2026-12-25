@@ -32,7 +32,7 @@ public class LineEditor {
                 if (c >= '@' && c <= '_') { send.send(String.valueOf((char) (c - '@'))); ctrlNext = false; continue; }
                 ctrlNext = false;
             }
-            if (cp == 0x7F) { backspace(); continue; }
+            if (cp == 0x7F || cp == '\b') { backspace(); continue; }
             if (cp < 0x20) { send.send(String.valueOf((char) cp)); continue; } // 控制字符直发
             echo(cp);
         }
@@ -40,23 +40,14 @@ public class LineEditor {
 
     private void echo(int cp) {
         buf.appendCodePoint(cp);
-        screen.putCodePoint(cp);
+        send.send(new String(Character.toChars(cp))); // vsh 端回显，顺序永远正确
     }
 
     private void backspace() {
         if (buf.length() == 0) return;
         int last = buf.codePointBefore(buf.length());
-        int n = Character.charCount(last);
-        buf.setLength(buf.length() - n);
-        boolean wide = TermScreen.isWide(last);
-        int c = screen.curColActive();
-        int steps = wide ? 2 : 1;
-        for (int i = 0; i < steps; i++) {
-            c = Math.max(0, c - 1);
-            screen.pendingWrap = 0;
-            screen.active()[screen.histBase() + screen.curRowActive()][c].ch = ' ';
-        }
-        screen.setCurColActive(c);
+        buf.setLength(buf.length() - Character.charCount(last));
+        send.send("\u007f"); // vsh 端擦除
     }
 
     public void commit() {
@@ -67,8 +58,7 @@ public class LineEditor {
             if (history.size() > 200) history.remove(0);
         }
         histIdx = -1;
-        screen.pendingWrap = 0;
-        send.send(line.isEmpty() ? "\n" : line + "\n");
+        send.send("\n"); // vsh 已逐字符回显过内容，只需换行
     }
 
     /** ↑/↓ 翻历史：重画当前行 */
@@ -79,22 +69,15 @@ public class LineEditor {
         if (ni >= history.size()) ni = history.size() - 1;
         if (ni == histIdx) return;
         histIdx = ni;
-        redrawLine();
-    }
-
-    private void redrawLine() {
-        // 清当前行重画
-        screen.setCurColActive(0);
-        screen.pendingWrap = 0;
-        TermScreen.Cell[] l = screen.active()[screen.histBase() + screen.curRowActive()];
-        for (int c = 0; c < screen.cols; c++) { l[c].ch = ' '; l[c].attr = screen.curAttrA(); }
+        // 擦除当前输入行（逐字符发退格，vsh 端回显擦除），再发新行内容
+        for (int i = 0; i < buf.length(); i++) send.send("\u007f");
         buf.setLength(0);
-        String s = histIdx >= 0 ? history.get(histIdx) : "";
-        for (int i = 0; i < s.length(); ) {
-            int cp = s.codePointAt(i);
+        String s2 = histIdx >= 0 ? history.get(histIdx) : "";
+        for (int i = 0; i < s2.length(); ) {
+            int cp = s2.codePointAt(i);
             i += Character.charCount(cp);
             buf.appendCodePoint(cp);
-            screen.putCodePoint(cp);
+            send.send(new String(Character.toChars(cp)));
         }
     }
 
