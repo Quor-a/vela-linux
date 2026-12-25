@@ -1430,11 +1430,26 @@ impl Cpu {
             }
         }
         // 独占/顺序 load-store：LDXR/LDAXR/LDAR (L=1)、STXR/STLXR/STLR (L=0)
-        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && matches!((i >> 10) & 0x3F, 0b111111 | 0b011111) {
-            // CAS/CASA/CASL/CASAL（LSE）：qemu 实测字段——比较/结果寄存器在 bits20-16，新值在 bits4-0
+        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && (i >> 16) & 0x1F == 0x1F {
+            // LDAR/LDARB/LDARH（bit23=1,bit21=1,bits20-16=11111）：普通 acquire 加载
             let size = (i >> 30) & 3;
-            let t = (i >> 16) & 0x1F; // 比较/结果
-            let v = i & 0x1F;         // 新值
+            let rt = i & 0x1F;
+            let rn = (i >> 5) & 0x1F;
+            let addr = self.r_or_sp(rn);
+            let v = read_int(&mem_read(mem, addr, bytes_of(size)));
+            match size {
+                3 => self.w(rt, v),
+                2 => self.w32(rt, v as u32),
+                1 => self.w(rt, v & 0xFFFF),
+                _ => self.w(rt, v & 0xFF),
+            }
+        }
+        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && (i >> 16) & 0x1F != 0x1F {
+            // CAS/CASA/CASL/CASAL（LSE，全尺寸）：objdump 实测——bits4-0=Rt（比较+结果），
+            // bits20-16=Rs（相等时写入的值），bits15-10=0b011111（字/双字）或 0b111111（字节/半字）
+            let size = (i >> 30) & 3;
+            let t = i & 0x1F;         // 比较/结果
+            let v = (i >> 16) & 0x1F; // 新值
             let rn = (i >> 5) & 0x1F;
             let addr = self.r_or_sp(rn);
             let sz = bytes_of(size);
