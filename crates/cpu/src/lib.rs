@@ -106,6 +106,7 @@ impl Cpu {
             std::eprintln!("[cpu] run start pc={:#x} x0={:#x} x30={:#x} sp={:#x} blocked={}", self.pc, self.x[0], self.x[30], self.sp, self.blocked);
         }
         let trace = std::env::var("VELA_TRACE").is_ok();
+        let pcdump: u64 = std::env::var("VELA_PCDUMP").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(u64::MAX);
         let max_steps: u64 = std::env::var("VELA_MAX_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let mut steps = 0u64;
         let mut watch: Vec<(usize, u64)> = if std::env::var("VELA_WATCH").is_ok() {
@@ -123,6 +124,10 @@ impl Cpu {
                 }
             }
             for (r, old) in watch.iter_mut() { *old = self.x[*r]; }
+            if self.pc == pcdump {
+                eprintln!("[PCDUMP pc={:#x}]", self.pc);
+                for k in 0..31 { eprintln!("  x{}={:#x}", k, self.x[k]); }
+            }
             if steps > max_steps {
                 panic!("step limit exceeded at pc={:#x} insn={:#010x}", self.pc, {
                     let mut b = [0u8; 4];
@@ -1201,7 +1206,8 @@ impl Cpu {
         // FP 标量指令（bits28-24=11110）中 bit29=1 的（FCMGE/FCMLE #0 等，grp26 也是 0xF）
         // bits25-24=10，须排除，否则 FCMGE Dd,Dn,#0 被静默当 load 吞掉
         // （libgcc uw_frame_state_for 依赖它，曾致 C++ 异常展开 PC 变垃圾 → abort）。
-        else if (i >> 26) & 0xF == 0xF && (i >> 24) & 3 != 2 {
+        else if (i >> 26) & 0xF == 0xF && (i >> 24) & 3 != 2
+                 && (i & 0xFF80_0C00) != 0x7F00_0400 && (i & 0xFF80_0C00) != 0x5F00_0400 {
             let opc = (i >> 22) & 0x3;
             let rn = (i >> 5) & 0x1F;
             let rt = i & 0x1F;
@@ -1737,6 +1743,24 @@ impl Cpu {
             }
             self.q[rd as usize] = d;
         }
+        // 标量位移（立即数）：SSHR/USHR (scalar, bit28=1)
+        else if (i & 0xFF80_0C00) == 0x7F00_0400 || (i & 0xFF80_0C00) == 0x5F00_0400 {
+            let u = (i >> 29) & 1;
+            let immh = (i >> 19) & 0xF;
+            let imm7 = (i >> 16) & 0x7F; // immh:immb
+            let opcode = (i >> 10) & 0x3F;
+            let rn = (i >> 5) & 0x1F;
+            let rd = i & 0x1F;
+            if opcode == 0b000001 && immh >= 8 { // 64-bit 标量
+                let shift = 128 - ((immh as usize) << 3 | imm7 as usize);
+                let v = self.q[rn as usize][0];
+                let r = if u == 1 { v >> shift } else { ((v as i64) >> shift) as u64 };
+                self.q[rd as usize][0] = r;
+                self.q[rd as usize][1] = 0;
+            } else {
+                panic!("scalar shift unimplemented opcode={:#x} immh={:#x} insn={:#x}", opcode, immh, i);
+            }
+        }
         // // 向量位移（立即数）：SSHR/USHR (op=000001)、SHRN/USHLL 类 (op=100001)
         else if i & 0x9F80_0C00 == 0x0F00_0400 {
             let q = (i >> 30) & 1;
@@ -1936,7 +1960,7 @@ impl Cpu {
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
         // FMOV（通用寄存器 ↔ SIMD 标量 64 位）
-        else if i & 0xFFE0_FC00 == 0x9E60_0000 {
+        else if i & 0xFFE0_FC00 == 0x9E60_0000 && matches!((i >> 16) & 0x3F, 0x26 | 0x27) {
             let rd = i & 0x1F;
             let rn = (i >> 5) & 0x1F;
             if d_to_gp(i) {
@@ -2047,8 +2071,23 @@ impl Cpu {
                     0b0111 => { let mn = |a: f64, b: f64| if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) };
                                 if ftype == 1 { wr_d(self, rd, mn(v_rn(), v_rm())) } else { wr_s(self, rd, mn(s_rn() as f64, s_rm() as f64) as f32) } }  // FMINNM
                     0b1000 => { if ftype == 1 { wr_d(self, rd, -(v_rn() * v_rm())) } else { wr_s(self, rd, -(s_rn() * s_rm())) } } // FNMUL
-                    0b1101 => { // FABD：绝对差（gcc/libm 向量化路径）
-                        if ftype == 1 { wr_d(self, rd, (v_rn() - v_rm()).abs()) } else { wr_s(self, rd, (s_rn() - s_rm()).abs()) }
+                    0b1101 => {
+                        if (i >> 10) & 1 == 1 {
+                            // FABD：绝对差（gcc/libm 向量化路径）
+                            if ftype == 1 { wr_d(self, rd, (v_rn() - v_rm()).abs()) } else { wr_s(self, rd, (s_rn() - s_rm()).abs()) }
+                        } else {
+                            // UCVTF/SCVTF (scalar, vector-src)：bit29 选无符号/有符号
+                            // 整数位模式在 q[rn] 低 64/32 位 → 浮点（python hashtable_rehash 用）
+                            let uu = (i >> 29) & 1;
+                            if std::env::var("VELA_IMMDBG").is_ok() { eprintln!("[UCVTFs] rn={} rd={} srcbits={:#x}", rn, rd, self.q[rn as usize][0]); }
+                            if ftype == 1 {
+                                let v = if uu == 1 { self.q[rn as usize][0] as u64 as f64 } else { self.q[rn as usize][0] as i64 as f64 };
+                                wr_d(self, rd, v);
+                            } else {
+                                let v = if uu == 1 { (self.q[rn as usize][0] as u32) as u64 as f32 } else { (self.q[rn as usize][0] as u32) as i32 as f32 };
+                                wr_s(self, rd, v);
+                            }
+                        }
                     }
                     0b1011 => {
                         // ADDP scalar：q[rn] 低/高两半相加（此表内 0b1011 只此一种，
@@ -2142,40 +2181,40 @@ impl Cpu {
                             wr_s(self, rd, src);
                         }
                     }
-                    0x1E => { // FCVTAS（就近远离零舍入转整数，glibc printf/strtod 用）
+                    0x1E => { // FCVTAS（就近远离零舍入转整数，glibc printf/strtod 用）——源是 Rn（FP 寄存器）！
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd() as i64 as u64) } else { self.w32(rd, v_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, v_rn() as i64 as u64) } else { self.w32(rd, v_rn() as i32 as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as i64 as u64) } else { self.w32(rd, s_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as i64 as u64) } else { self.w32(rd, s_rn() as i32 as u32) }
                         }
                     }
                     0x1F => { // FCVTAU
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd().to_bits()) } else { self.w32(rd, v_rd().to_bits() as u32) }
+                            if sf == 1 { self.w(rd, v_rn().to_bits()) } else { self.w32(rd, v_rn().to_bits() as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as u64) } else { self.w32(rd, s_rd() as u64 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as u64) } else { self.w32(rd, s_rn() as u64 as u32) }
                         }
                     }
                     0x0F => { // FCVTZS 定点变体（rmode=11, bits17-16=11, bits15-10=scale）—— glibc strtod/printf 用
                         let scale = ((i >> 10) & 0x3F) as u32;
-                        let (m, is_d) = if ftype == 1 { (v_rd(), true) } else { (s_rd() as f64, false) };
+                        let (m, is_d) = if ftype == 1 { (v_rn(), true) } else { (s_rn() as f64, false) };
                         let scaled = if scale > 0 { m / (1u64 << scale) as f64 } else { m };
                         let v = scaled as i64 as u64;
                         if is_d { if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as i32 as u32) } }
                         else { if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as i32 as u32) } }
                     }
-                    0x18 => { // FCVTZS（默认 RNE，饱和）
+                    0x18 => { // FCVTZS（默认 RNE，饱和）——源是 Rn！
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd() as i64 as u64) } else { self.w32(rd, v_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, v_rn() as i64 as u64) } else { self.w32(rd, v_rn() as i32 as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as i64 as u64) } else { self.w32(rd, s_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as i64 as u64) } else { self.w32(rd, s_rn() as i32 as u32) }
                         }
                     }
-                    0x19 => { // FCVTZU
+                    0x19 => { // FCVTZU —— 源是 Rn！
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd() as u64) } else { self.w32(rd, v_rd() as u64 as u32) }
+                            if sf == 1 { self.w(rd, v_rn() as u64) } else { self.w32(rd, v_rn() as u64 as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as u64) } else { self.w32(rd, s_rd() as u64 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as u64) } else { self.w32(rd, s_rn() as u64 as u32) }
                         }
                     }
                     6 => { // FMOV fp→gp

@@ -828,7 +828,7 @@ impl Process {
     /// CPU 访存故障 → SIGSEGV（有 handler 则投递，否则终止）
     pub fn on_cpu_fault(&mut self, cpu: &mut vela_cpu::Cpu, addr: u64) {
         if std::env::var("VELA_SYSTRACE").is_ok() {
-            std::eprintln!("[sigsegv] pid={} addr={:#x} pc={:#x}", self.pid, addr, cpu.pc);
+            std::eprintln!("[sigsegv] pid={} addr={:#x} pc={:#x} insn={:#010x} sp={:#x} x0={:#x} x1={:#x} x2={:#x}", self.pid, addr, cpu.pc, u32::from_le_bytes(self.mem.read_bytes(cpu.pc,4).try_into().unwrap_or([0;4])), cpu.sp, cpu.x[0], cpu.x[1], cpu.x[2]);
         }
         let h = self.sigactions[11];
         if h != 0 {
