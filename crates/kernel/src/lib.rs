@@ -727,7 +727,8 @@ impl Process {
             (13, 0),                  // AT_GID
             (14, 0),                  // AT_EGID
             (15, 0),                  // AT_HWCAP? 实际 hwcap 编号是 16
-            (16, 0),                  // AT_HWCAP
+            (16, 0xEFFFFFB),          // AT_HWCAP（对齐 qemu -cpu max）
+            (26, 0x18007FC77FFF),     // AT_HWCAP2
             (17, 100),                // AT_CLKTCK
             (23, 0),                  // AT_SECURE
             (25, rand_ptr),           // AT_RANDOM

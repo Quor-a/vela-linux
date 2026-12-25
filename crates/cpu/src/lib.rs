@@ -1430,7 +1430,7 @@ impl Cpu {
             }
         }
         // 独占/顺序 load-store：LDXR/LDAXR/LDAR (L=1)、STXR/STLXR/STLR (L=0)
-        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && (i >> 10) & 0x3F == 0b111111 {
+        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && matches!((i >> 10) & 0x3F, 0b111111 | 0b011111) {
             // CAS/CASA/CASL/CASAL（LSE）：qemu 实测字段——比较/结果寄存器在 bits20-16，新值在 bits4-0
             let size = (i >> 30) & 3;
             let t = (i >> 16) & 0x1F; // 比较/结果
@@ -2436,10 +2436,43 @@ impl Cpu {
                 self.q[rd as usize][k] = v;
             }
         }
-        // stlur/ldlur（RCpc2 LDSTUR，32/64 位）：语义 = 普通非缩放偏移 load/store
-        else if matches!((i >> 22) & 0x3FF, 0x164 | 0x165 | 0x364 | 0x365) {
+        // MOPS（Armv8.7 memcpy/memset）：类 011001、bit10=1；CPY=bits23-22∈{00,01,10}，SET=11。
+        // 字段：dst=bits[4:0]，src/值=bits[20:16]，长度=bits[9:5]
+        else if (i >> 24) & 0x3F == 0b011001 && (i >> 10) & 1 == 1 {
+            let rd = i & 0x1F;          // 目标地址
+            let rs = (i >> 16) & 0x1F;  // 源地址（cpy）/ 值（set）
+            let rm = (i >> 5) & 0x1F;   // 长度
+            if (i >> 22) & 3 != 0b11 {
+                // CPY：bits23-22 = 10（f/m/e 都是正向 memcpy 语义）
+                let n = self.r(rm) as usize;
+                let mut d = self.r(rd); let mut s = self.r(rs);
+                if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[MOPS-COPY] pc={:#x} rd=x{} d={:#x} rs=x{} s={:#x} rm=x{} n={}", pc, rd, d, rs, s, rm, n); }
+                let mut buf = vec![0u8; n];
+                if n > 0 { mem.read(s, &mut buf); mem.write(d, &buf); }
+                self.set_r_or_sp(rd, d.wrapping_add(n as u64));
+                self.set_r_or_sp(rs, s.wrapping_add(n as u64));
+                self.set_r_or_sp(rm, 0);
+            } else {
+                // SET：Xn = 8 字节填充模式，Xm = 字节数（写回不递减 Xm）
+                let n = self.r(rm) as usize;
+                let mut d = self.r(rd);
+                let pat = self.r(rs).to_le_bytes();
+                if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[MOPS-SET] pc={:#x} rd=x{} d={:#x} rs=x{} rm=x{} n={}", pc, rd, d, rs, rm, n); }
+                let mut off = 0usize;
+                while off < n {
+                    let c = (n - off).min(8);
+                    mem.write(d + off as u64, &pat[..c]);
+                    off += c;
+                }
+                self.set_r_or_sp(rd, d.wrapping_add(n as u64));
+                self.set_r_or_sp(rs, self.r(rs).wrapping_add(n as u64));
+                self.set_r_or_sp(rm, self.r(rm).wrapping_sub(n as u64));
+            }
+        }
+        // stlur/ldlur（RCpc2 LDAPUR/STLUR 全宽度）：类 011001、bit10=0 区别于 MOPS（bit10=1）
+        else if (i >> 24) & 0x3F == 0b011001 && (i >> 10) & 1 == 0 {
             let store = (i >> 22) & 1 == 0;
-            let size = if (i >> 31) & 1 == 1 { 8usize } else { 4 };
+            let size = match (i >> 30) & 3 { 0 => 1usize, 1 => 2, 2 => 4, _ => 8 };
             let imm = ((i >> 12) & 0x1FF) as u64;
             let imm = if imm & 0x100 != 0 { imm | !0x1FF } else { imm }; // 符号扩展 9 位
             let rn = (i >> 5) & 0x1F;
