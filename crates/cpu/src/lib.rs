@@ -117,6 +117,13 @@ impl Cpu {
         } else { Vec::new() };
         loop {
             steps += 1;
+            if std::env::var("VELA_IMMDBG2").is_ok() && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
+                let mut tmp = [0u8; 8]; let mut tp = [0u8; 8];
+                mem.read(self.x[0], &mut tmp);
+                mem.read(self.x[2] + 8, &mut tp);
+                std::eprintln!("[PM] pc={:#x} x0={:#x} x2={:#x} x3={:#x} mem[x0]={:#x} mem[fp]={:#x}", self.pc, self.x[0], self.x[2], self.x[3],
+                    u64::from_le_bytes(tmp), u64::from_le_bytes(tp));
+            }
             for (r, old) in &watch {
                 let v = self.x[*r];
                 if v != *old {
@@ -903,7 +910,9 @@ impl Cpu {
                     b2.extend(self.q[rt2 as usize][1].to_le_bytes());
                     b2.truncate(bytes);
                     mem.write(addr, &b1);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                     mem.write(addr + bytes as u64, &b2);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                 } else {
                     let v1 = if sf == 1 { self.r(rt) } else { self.r32(rt) as u64 };
                     let v2 = if sf == 1 { self.r(rt2) } else { self.r32(rt2) as u64 };
@@ -913,7 +922,9 @@ impl Cpu {
                         std::eprintln!("[STP] addr={:#x} v1={:#x} v2={:#x} bytes={}", addr, v1, v2, bytes);
                     }
                     mem.write(addr, &b1);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                     mem.write(addr + bytes as u64, &b2);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                 }
             }
             if am_hi == 0b001 {
@@ -1029,6 +1040,7 @@ impl Cpu {
                     std::eprintln!("[W] pc={:#x} addr={:#x} v={:#x}", pc, addr, v);
                 }
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             }
             if wb {
                 self.set_r_or_sp(rn, addr);
@@ -1277,7 +1289,11 @@ impl Cpu {
                     b.extend(self.q[rt as usize][1].to_le_bytes());
                 }
                 b.truncate(bytes);
+                if std::env::var("VELA_WMEM").is_ok() {
+                    std::eprintln!("[VSTUR] pc={:#x} addr={:#x} head={}", pc, addr, b.iter().rev().take(8).map(|x| format!("{:02x}", x)).collect::<String>());
+                }
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             }
         }
         // LD1/ST1（multiple structures）：0Q001100 01000000 0L00 opc Rn Rt
@@ -1378,6 +1394,7 @@ impl Cpu {
                     v[0..8].copy_from_slice(&cur[0].to_le_bytes());
                     v[8..16].copy_from_slice(&cur[1].to_le_bytes());
                     mem.write(a, &v[off..off + esz]);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {a}); }
                 }
             }
             if (i >> 23) & 1 == 1 {
@@ -1404,6 +1421,7 @@ impl Cpu {
             };
             let nb = nv.to_le_bytes();
             mem.write(addr, &nb[..sz]);
+            if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             match size {
                 3 => self.w(t, old),
                 2 => self.w32(t, old as u32),
@@ -1427,7 +1445,9 @@ impl Cpu {
             }
             if cmpv == old {
                 let nb = self.r(v).to_le_bytes();
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[LSE] addr={:#x}", addr); }
                 mem.write(addr, &nb[..sz]);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             }
             match size {
                 3 => self.w(t, old),
@@ -1459,7 +1479,9 @@ impl Cpu {
             } else {
                 let mut b = self.r(rt).to_le_bytes().to_vec();
                 b.truncate(bytes_of(size));
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[STXR] pc={:#x} addr={:#x}", pc, addr); }
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                 // STXR/STLXR：Rs=0 表示成功（单线程恒成功）
                 if rs != 0x1F {
                     self.w32(rs, 0);
@@ -2427,6 +2449,7 @@ impl Cpu {
                 let v = self.x[rt as usize];
                 let b = v.to_le_bytes()[..size].to_vec();
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             } else {
                 let mut b = vec![0u8; size];
                 mem.read(addr, &mut b);

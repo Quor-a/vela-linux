@@ -334,6 +334,18 @@ impl Memory {
         if std::env::var("VELA_SYSTRACE").is_ok() {
             std::eprintln!("[wraw] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
         }
+        if std::env::var("VELA_WPROBE").is_ok() {
+            let start = addr & !(PAGE - 1);
+            let mut a = start;
+            while a < addr + buf.len() as u64 {
+                for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
+                    if a <= pa && pa + 8 <= a + PAGE {
+                        std::eprintln!("[WPRAW] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
+                    }
+                }
+                a += PAGE;
+            }
+        }
         if !self.native.is_empty() {
             if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + buf.len() as u64 - 1)) {
                 if h1 - h0 == buf.len() as u64 - 1 {
@@ -366,6 +378,8 @@ impl Memory {
     fn page(&self, idx: u64) -> Option<&[u8; PAGE as usize]> {
         self.pages.get(&idx).map(|p| &**p)
     }
+    /// 探针辅助
+fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= addr + len as u64 && (pa - addr) as usize + 8 <= len }
     /// 跨页安全读
     pub fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
         if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
@@ -392,10 +406,27 @@ impl Memory {
             }
             done += n;
         }
+        if std::env::var("VELA_RPROBE").is_ok() {
+            for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
+                if addr <= pa && addr + len as u64 > pa && Self::off8_ok(addr, len, pa) {
+                    let off = (pa - addr) as usize;
+                    let mut t = [0u8; 8];
+                    t.copy_from_slice(&out[off..off+8]);
+                    let v = u64::from_le_bytes(t);
+                    if v != 0 {
+                        std::eprintln!("[RP] addr={:#x} v={:#x}", pa, v);
+                    }
+                }
+            }
+        }
         out
     }
     /// 跨页安全写
+    #[track_caller]
     pub fn write_bytes(&mut self, addr: u64, buf: &[u8]) {
+        if std::env::var("VELA_WMEM").is_ok() && addr >= 0x7efc00000 && addr < 0x7efe00000 {
+            std::eprintln!("[KWR] addr={:#x} len={} head={:02x?} site={}", addr, buf.len(), &buf[..buf.len().min(8)], std::panic::Location::caller());
+        }
         let watch = std::env::var("VELA_WATCH").ok();
 if let Some(w) = &watch {
     let mut it = w.split(':');
@@ -427,6 +458,31 @@ if let Some(w) = &watch {
             let n = ((PAGE as usize) - in_page).min(buf.len() - done);
             let idx = a / PAGE;
             let pg = self.page_mut(idx);
+            if std::env::var("VELA_WPROBE").is_ok() {
+                let base = idx * PAGE;
+                for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
+                    if base <= pa && pa + 8 <= base + PAGE {
+                        let off = (pa - base) as usize;
+                        let mut t = [0u8; 8];
+                        let lo = off.max(in_page);
+                        let hi = (off + 8).min(in_page + n);
+                        if hi > lo { t[..hi - lo].copy_from_slice(&pg[lo..hi]); }
+                        let pre = t;
+                        let mut post = [0u8; 8];
+                        for i in 0..8 {
+                            let ga = pa + i as u64;
+                            if ga >= addr && ga < addr + buf.len() as u64 {
+                                post[i] = buf[(ga - addr) as usize];
+                            } else { post[i] = t[i]; }
+                        }
+                        let vpre = u64::from_le_bytes(pre);
+                        let vpost = u64::from_le_bytes(post);
+                        if vpre != 0 || vpost != 0 {
+                            std::eprintln!("[WP] addr={:#x} pre={:#x} post={:#x}", pa, vpre, vpost);
+                        }
+                    }
+                }
+            }
             pg[in_page..in_page + n].copy_from_slice(&buf[done..done + n]);
             done += n;
         }
@@ -548,6 +604,8 @@ pub struct Process {
     restorers: [u64; 65], // 已跟踪 fd（0/1/2 直通）
     root: PathBuf,         // rootfs 根目录（guest / 的宿主映射）
     cwd: String,           // guest 当前目录（rootfs 内路径）
+    /// /proc/self/exe 应返回的宿主路径（对齐 qemu-user 行为：guest 二进制的宿主绝对路径）
+    exe_host_path: String,
     /// 子进程保存的宿主 fd0/1/2 快照（退出时恢复，防重定向泄漏到父进程）
     child_saved_fds: Option<[i32; 3]>,
     /// 进程已退出（防再次调度）
@@ -738,6 +796,15 @@ impl Process {
             sigactions: [0u64; 65],
             restorers: [0u64; 65],
             root: root.clone(),
+            exe_host_path: {
+                // 对齐 qemu-user：/proc/self/exe = guest 二进制的宿主绝对路径
+                let a0 = argv.first().cloned().unwrap_or_default();
+                if a0.starts_with('/') {
+                    format!("{}{}", root.display(), a0)
+                } else {
+                    std::env::current_dir().map(|d| format!("{}/{}", d.display(), a0)).unwrap_or(a0)
+                }
+            },
         }
     }
 
@@ -1096,6 +1163,7 @@ impl Process {
                         sigactions: self.sigactions,
                         restorers: self.restorers,
                         root: self.root.clone(),
+                        exe_host_path: self.exe_host_path.clone(),
                         pid: child_pid,
                         children: Vec::new(),
                         thread_pending: Vec::new(),
@@ -2210,9 +2278,13 @@ impl Process {
                 // /proc/self/exe → 宿主侧真实 ELF 路径（glibc _dl_get_origin 断言首字节为 '/'）
                 let path = self.mem.read_cstr(a(1));
                 let target = if path == "/proc/self/exe" {
-                    std::env::current_exe()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "/proc/self/exe".to_string())
+                    if !self.exe_host_path.is_empty() {
+                        self.exe_host_path.clone()
+                    } else {
+                        std::env::current_exe()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| "/proc/self/exe".to_string())
+                    }
                 } else {
                     String::new()
                 };
