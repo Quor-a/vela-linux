@@ -935,7 +935,8 @@ impl Cpu {
             }
         }
         // SINGLE: LDR/STR 全家族 (bits29-26 = 1110, bits25-24 != 10 排除 CCMP/CCMN)
-        else if (i >> 26) & 0xF == 0xE && (i >> 24) & 0x3 != 0b10 {
+        else if (i >> 26) & 0xF == 0xE && (i >> 24) & 0x3 != 0b10
+            && !((i >> 24) & 0x3F == 0x38 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1) {
             let size = (i >> 30) & 0x3;
             let opc = (i >> 22) & 0x3;
             let rn = (i >> 5) & 0x1F;
@@ -1406,8 +1407,8 @@ impl Cpu {
         // SWP/LDADD/LDADDAL 等 LSE 原子交换/累加（grp24=0x38，bit23=1）
         else if (i >> 24) & 0x3F == 0x38 && (i >> 23) & 1 == 1 {
             let size = (i >> 30) & 3;
-            let t = (i >> 16) & 0x1F; // 结果（旧值）
-            let v = i & 0x1F;         // 操作数
+            let v = (i >> 16) & 0x1F; // 源（写入值）
+            let t = i & 0x1F;         // 结果（旧值）
             let rn = (i >> 5) & 0x1F;
             let addr = self.r_or_sp(rn);
             let sz = bytes_of(size);
@@ -1419,6 +1420,7 @@ impl Cpu {
             } else {
                 panic!("LSE atomic opcode {:#x} insn={:#x}", (i >> 10) & 0x3F, i)
             };
+            if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[LSE] pc={:#x} insn={:#x} t={} v={} addr={:#x} old={:#x} nv={:#x}", pc, i, t, v, addr, old, nv); }
             let nb = nv.to_le_bytes();
             mem.write(addr, &nb[..sz]);
             if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
