@@ -1413,12 +1413,26 @@ impl Cpu {
             let addr = self.r_or_sp(rn);
             let sz = bytes_of(size);
             let old = read_int(&mem_read(mem, addr, sz));
-            let nv = if (i >> 10) & 0x3F == 0b100000 {
+            let opc = (i >> 10) & 0x3F;
+            let nv = if opc == 0b100000 {
                 self.r(v) // SWP
-            } else if (i >> 10) & 0x3F == 0b000000 {
-                old.wrapping_add(self.r(v)) // LDADD
             } else {
-                panic!("LSE atomic opcode {:#x} insn={:#x}", (i >> 10) & 0x3F, i)
+                // LDADD/LDCLR/LDEOR/LDSET/LDMAX/LDMIN/LDUMAX/LDUMIN（按 32/16/8 位宽度截断）
+                let sv = if size == 3 { self.r(v) } else if size == 2 { self.r(v) & 0xFFFF_FFFF } else if size == 1 { self.r(v) & 0xFFFF } else { self.r(v) & 0xFF };
+                let oldn = old;
+                let res: u64 = match opc {
+                    0b000000 => oldn.wrapping_add(sv),                 // LDADD
+                    0b000100 => oldn & !sv,                            // LDCLR
+                    0b001000 => oldn ^ sv,                             // LDEOR
+                    0b001100 => oldn | sv,                             // LDSET
+                    0b010000 => { let (a, b) = (oldn as i64, sv as i64); if a < b { oldn } else { sv } }          // LDMAX
+                    0b010100 => { let (a, b) = (oldn as i64, sv as i64); if a > b { oldn } else { sv } }          // LDMIN
+                    0b011000 => if oldn < sv { oldn } else { sv },     // LDUMAX
+                    0b011100 => if oldn > sv { oldn } else { sv },     // LDUMIN
+                    _ => panic!("LSE atomic opcode {:#x} insn={:#x}", opc, i),
+                };
+                let m: u64 = match size { 3 => !0u64, 2 => 0xFFFF_FFFF, 1 => 0xFFFF, _ => 0xFF };
+                (res & m) | (oldn & !m)
             };
             if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[LSE] pc={:#x} insn={:#x} t={} v={} addr={:#x} old={:#x} nv={:#x}", pc, i, t, v, addr, old, nv); }
             let nb = nv.to_le_bytes();
