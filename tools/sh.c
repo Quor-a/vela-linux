@@ -342,6 +342,14 @@ static void reap_jobs(void) {
 }
 
 static int exec_pipeline(char **toks, int ntok, int bg) {
+    /* # 注释：截掉首个以 # 开头的 token 及其后 */
+    for (int i = 0; i < ntok; i++) {
+        if (toks[i][0] == '#') {
+            if (i == 0) return 0;
+            ntok = i;
+            break;
+        }
+    }
     /* 先切 ; && || */
     static const char *seq_ops[] = {";", "&&", "||", NULL};
     int op = find_op(toks, ntok, seq_ops);
@@ -523,16 +531,44 @@ static void repl(void) {
     var_set("PS1", "\033[32mvsh\033[36m>\033[0m ");
     for (;;) {
         reap_jobs();
-        const char *ps1 = var_get("PS1");
-        fputs(ps1 ? ps1 : "vsh> ", stdout); fflush(stdout);
-        if (!fgets(line, MAXLINE, stdin)) { printf("\n"); break; }
+        printf("\033[32mroot@localhost\033[36m:%s\033[0m# ", g_cwd); fflush(stdout);
+        /* 逐字符读取并自行回显（管道无 tty echo；App 端不本地画屏，避免与输出叠行） */
+        {
+            size_t li = 0;
+            int ch;
+            while ((ch = getchar()) != EOF && ch != '\n' && ch != '\r') {
+                if (ch == '\t') { line[li++] = '\t'; putchar('\t'); fflush(stdout); continue; }
+                if (ch == 0x7f || ch == '\b') {
+                    /* 按逻辑字符退格：跳过 UTF-8 续字节，按显示宽度擦 */
+                    while (li > 0 && ((unsigned char) line[li-1] & 0xC0) == 0x80) li--;
+                    if (li > 0) {
+                        li--;
+                        int w = ((unsigned char) line[li] & 0x80) ? 2 : 1;
+                        for (int k = 0; k < w; k++) putchar('\b');
+                        for (int k = 0; k < w; k++) putchar(' ');
+                        for (int k = 0; k < w; k++) putchar('\b');
+                        fflush(stdout);
+                    }
+                    continue;
+                }
+                if (ch == 0x03) { printf("^C\n"); fflush(stdout); li = 0; break; }
+                if (li < MAXLINE - 1) { line[li++] = (char) ch; putchar(ch); fflush(stdout); }
+            }
+            if (ch == EOF && li == 0) { printf("\n"); exit(g_status); }
+            if (ch == '\n') { putchar('\n'); fflush(stdout); }
+            line[li] = 0;
+        }
         /* Ctrl+C (0x03)：丢弃本行 */
         if (strchr(line, '\003')) { printf("^C\n"); fflush(stdout); continue; }
-        /* TAB 结尾：补全候选列出 */
+        /* 仅行尾 TAB 触发补全；行中 tab 是普通分隔符 */
         {
             size_t ll = strlen(line);
-            char *tb = strrchr(line, '\t');
-            if (tb) { try_complete(line); continue; }
+            if (ll && line[ll-1] == '\t') {
+                line[--ll] = 0;
+                if (ll == 0 || line[ll-1] != '\t') { try_complete(line); continue; }
+                /* 连续 tab 也按补全处理 */
+                try_complete(line); continue;
+            }
         }
         int len = strlen(line);
         while (len && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
