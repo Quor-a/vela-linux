@@ -697,8 +697,18 @@ impl Process {
             } else {
                 format!("{}/{}", root.display(), ip)
             };
-            let ibytes = std::fs::read(&host_ip)
-                .unwrap_or_else(|e| panic!("cannot read interpreter {} ({}): {}", ip, host_ip, e));
+            let ibytes = match std::fs::read(&host_ip) {
+                Ok(b) => {
+                    // 守卫：解释器必须是 aarch64 ELF（防止宿主 x86-64 载入器被路径直通误读）
+                    if b.len() >= 20 && b[0..4] == [0x7f, b'E', b'L', b'F']
+                        && u16::from_le_bytes([b[18], b[19]]) != 0xB7 {
+                        panic!("interpreter {} is not aarch64 ELF (e_machine={:#x})", ip,
+                            u16::from_le_bytes([b[18], b[19]]));
+                    }
+                    b
+                }
+                Err(e) => panic!("cannot read interpreter {} ({}): {}", ip, host_ip, e),
+            };
             let (ie, _, _, _, _, _) = load_elf(&mut mem, &ibytes, Some(INTERP_BASE));
             at_base = INTERP_BASE;
             at_entry = entry;
@@ -793,7 +803,8 @@ impl Process {
             mem,
             entry,
             stack_top: top,
-            cwd: "/".to_string(),
+            // 对齐 qemu-user：getcwd 返回宿主 cwd（qemu-user 无 chroot，相对路径按宿主 cwd 解析）
+            cwd: std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".to_string()),
             child_saved_fds: None,
             dead: false,
             brk: (brk_start + PAGE - 1) & !(PAGE - 1),
@@ -899,6 +910,26 @@ impl Process {
         } else {
             format!("{}/{}", self.root.display(), guest)
         };
+        // qemu-user 语义对齐：绝对路径在 rootfs 内不存在、但宿主同名路径存在时直通宿主
+        //（qemu-user 无 chroot：guest 绝对路径直接命中宿主 FS；仅 -L 前缀重定向库搜索）
+        // 守卫：仅当宿主目标是 aarch64 ELF 或目录时直通，防止误入宿主 x86-64 二进制
+        if guest.starts_with('/') && !std::path::Path::new(&p).exists() {
+            let hp = std::path::Path::new(guest);
+            if hp.exists() {
+                let ok = if hp.is_dir() {
+                    // 目录直通：realpath/stat 链需要中间目录存在（qemu-user 全宿主 FS 可见）
+                    true
+                } else {
+                    std::fs::read(hp).ok()
+                        .and_then(|b| { if b.len() >= 20 && b[0..4] == [0x7f, b'E', b'L', b'F'] {
+                            Some(u16::from_le_bytes([b[18], b[19]]))
+                        } else { None } })
+                        .map(|m| m == 0xB7) // EM_AARCH64
+                        .unwrap_or(false)
+                };
+                if ok { return guest.to_string(); }
+            }
+        }
         // rootfs 内解析符号链接；绝对链接目标重新加 rootfs 前缀，防止逃逸到宿主
         for _ in 0..16 {
             let md = match std::fs::symlink_metadata(&p) { Ok(m) => m, Err(_) => break };
@@ -1419,7 +1450,7 @@ impl Process {
                         let brkbuf = self.mem.read_bytes(0x40042000, 64);
                         std::eprintln!("[BRKBUF] {:02x?}", brkbuf);
                     }
-                    std::eprintln!("[ret] openat ptr={:#x} raw={:02x?} flags={:#x}={} errno={} hpath={}", a(1), &self.mem.read_bytes(a(1), 16), a(2), r, e, String::from_utf8_lossy(&cpath[..cpath.len().saturating_sub(1)]));
+                    std::eprintln!("[ret] openat ptr={:#x} raw={:02x?} flags={:#x}={} errno={} hpath={}", a(1), &self.mem.read_bytes(a(1), 160), a(2), r, e, String::from_utf8_lossy(&cpath[..cpath.len().saturating_sub(1)]));
                                     }
                 ret_open
             }
