@@ -98,6 +98,9 @@ public class MainActivity extends Activity {
         try {
             if (!marker.exists() || !ver.equals(new String(readAll(new FileInputStream(marker)), "UTF-8"))) need = true;
         } catch (Exception e) { need = true; }
+        // 自愈（Termux 式）：不信任版本标记，每次启动直接验关键文件
+        File pyChk = new File(rootfsDir, "usr/bin/python3.12");
+        if (!pyChk.exists() || pyChk.length() < 1000000) need = true;
         if (need) {
             // 残缺 rootfs（上次解压静默失败）强制重来
             File vshF = new File(rootfsDir, "bin/vsh");
