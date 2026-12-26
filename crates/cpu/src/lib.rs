@@ -3653,12 +3653,11 @@ fn size_log2(size: u32, opc: u32) -> u32 {
 }
 
 fn mem_read<M: GuestMem>(mem: &mut M, addr: u64, n: usize) -> Vec<u8> {
-    let mut b = vec![0u8; n];
-    mem.read(addr, &mut b);
-    if std::env::var("VELA_SYSTRACE").is_ok() && addr >= 0x490150 && addr < 0x490158 {
-        std::eprintln!("[MEMREAD] addr={:#x} v={:#x}", addr, u64::from_le_bytes(b[..8].try_into().unwrap()));
-    }
-    b
+    let mut b = [0u8; 32];
+    debug_assert!(n <= 32);
+    let n = n.min(32);
+    mem.read(addr, &mut b[..n]);
+    b[..n].to_vec()
 }
 
 #[inline]
