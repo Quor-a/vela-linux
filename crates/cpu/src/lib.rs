@@ -106,6 +106,7 @@ impl Cpu {
             std::eprintln!("[cpu] run start pc={:#x} x0={:#x} x30={:#x} sp={:#x} blocked={}", self.pc, self.x[0], self.x[30], self.sp, self.blocked);
         }
         let trace = std::env::var("VELA_TRACE").is_ok();
+        let pcdump: u64 = std::env::var("VELA_PCDUMP").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(u64::MAX);
         let max_steps: u64 = std::env::var("VELA_MAX_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let mut steps = 0u64;
         let mut watch: Vec<(usize, u64)> = if std::env::var("VELA_WATCH").is_ok() {
@@ -116,6 +117,13 @@ impl Cpu {
         } else { Vec::new() };
         loop {
             steps += 1;
+            if std::env::var("VELA_IMMDBG2").is_ok() && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
+                let mut tmp = [0u8; 8]; let mut tp = [0u8; 8];
+                mem.read(self.x[0], &mut tmp);
+                mem.read(self.x[2] + 8, &mut tp);
+                std::eprintln!("[PM] pc={:#x} x0={:#x} x2={:#x} x3={:#x} mem[x0]={:#x} mem[fp]={:#x}", self.pc, self.x[0], self.x[2], self.x[3],
+                    u64::from_le_bytes(tmp), u64::from_le_bytes(tp));
+            }
             for (r, old) in &watch {
                 let v = self.x[*r];
                 if v != *old {
@@ -123,6 +131,10 @@ impl Cpu {
                 }
             }
             for (r, old) in watch.iter_mut() { *old = self.x[*r]; }
+            if self.pc == pcdump {
+                eprintln!("[PCDUMP pc={:#x}]", self.pc);
+                for k in 0..31 { eprintln!("  x{}={:#x}", k, self.x[k]); }
+            }
             if steps > max_steps {
                 panic!("step limit exceeded at pc={:#x} insn={:#010x}", self.pc, {
                     let mut b = [0u8; 4];
@@ -135,8 +147,8 @@ impl Cpu {
             let i = u32::from_le_bytes(insn);
             if trace {
                 eprintln!(
-                "pc={:#x} insn={:#010x} x0={:#x} x4={:#x} x5={:#x} x6={:#x} x1={:#x} x2={:#x} x8={:#x} sp={:#x} lr={:#x} t19={:#x} t20={:#x} t25={:#x} t26={:#x} t27={:#x} t22={:#x} t23={:#x} t24={:#x} t28={:#x} f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
-                self.pc, i, self.x[0], self.x[4], self.x[5], self.x[6], self.x[1], self.x[2], self.x[8], self.sp, self.x[30], self.x[19], self.x[20], self.x[25], self.x[26], self.x[27], self.x[22], self.x[23], self.x[24], self.x[28],
+                "	PC={:#x} I={:#010x}	R={:02x?}	f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
+                self.pc, i, self.x,
                 self.n as u8,
                 self.z as u8,
                 self.c as u8,
@@ -898,7 +910,9 @@ impl Cpu {
                     b2.extend(self.q[rt2 as usize][1].to_le_bytes());
                     b2.truncate(bytes);
                     mem.write(addr, &b1);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                     mem.write(addr + bytes as u64, &b2);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                 } else {
                     let v1 = if sf == 1 { self.r(rt) } else { self.r32(rt) as u64 };
                     let v2 = if sf == 1 { self.r(rt2) } else { self.r32(rt2) as u64 };
@@ -908,7 +922,9 @@ impl Cpu {
                         std::eprintln!("[STP] addr={:#x} v1={:#x} v2={:#x} bytes={}", addr, v1, v2, bytes);
                     }
                     mem.write(addr, &b1);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                     mem.write(addr + bytes as u64, &b2);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                 }
             }
             if am_hi == 0b001 {
@@ -919,7 +935,8 @@ impl Cpu {
             }
         }
         // SINGLE: LDR/STR 全家族 (bits29-26 = 1110, bits25-24 != 10 排除 CCMP/CCMN)
-        else if (i >> 26) & 0xF == 0xE && (i >> 24) & 0x3 != 0b10 {
+        else if (i >> 26) & 0xF == 0xE && (i >> 24) & 0x3 != 0b10
+            && !((i >> 24) & 0x3F == 0x38 && (i >> 21) & 1 == 1 && (i >> 11) & 1 == 0) {
             let size = (i >> 30) & 0x3;
             let opc = (i >> 22) & 0x3;
             let rn = (i >> 5) & 0x1F;
@@ -1024,6 +1041,7 @@ impl Cpu {
                     std::eprintln!("[W] pc={:#x} addr={:#x} v={:#x}", pc, addr, v);
                 }
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             }
             if wb {
                 self.set_r_or_sp(rn, addr);
@@ -1201,7 +1219,8 @@ impl Cpu {
         // FP 标量指令（bits28-24=11110）中 bit29=1 的（FCMGE/FCMLE #0 等，grp26 也是 0xF）
         // bits25-24=10，须排除，否则 FCMGE Dd,Dn,#0 被静默当 load 吞掉
         // （libgcc uw_frame_state_for 依赖它，曾致 C++ 异常展开 PC 变垃圾 → abort）。
-        else if (i >> 26) & 0xF == 0xF && (i >> 24) & 3 != 2 {
+        else if (i >> 26) & 0xF == 0xF && (i >> 24) & 3 != 2
+                 && (i & 0xFF80_0C00) != 0x7F00_0400 && (i & 0xFF80_0C00) != 0x5F00_0400 {
             let opc = (i >> 22) & 0x3;
             let rn = (i >> 5) & 0x1F;
             let rt = i & 0x1F;
@@ -1271,7 +1290,11 @@ impl Cpu {
                     b.extend(self.q[rt as usize][1].to_le_bytes());
                 }
                 b.truncate(bytes);
+                if std::env::var("VELA_WMEM").is_ok() {
+                    std::eprintln!("[VSTUR] pc={:#x} addr={:#x} head={}", pc, addr, b.iter().rev().take(8).map(|x| format!("{:02x}", x)).collect::<String>());
+                }
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             }
         }
         // LD1/ST1（multiple structures）：0Q001100 01000000 0L00 opc Rn Rt
@@ -1372,6 +1395,7 @@ impl Cpu {
                     v[0..8].copy_from_slice(&cur[0].to_le_bytes());
                     v[8..16].copy_from_slice(&cur[1].to_le_bytes());
                     mem.write(a, &v[off..off + esz]);
+                    if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {a}); }
                 }
             }
             if (i >> 23) & 1 == 1 {
@@ -1380,24 +1404,47 @@ impl Cpu {
                 if rn != 31 { self.set_r_or_sp(rn, base.wrapping_add(inc)); }
             }
         }
-        // SWP/LDADD/LDADDAL 等 LSE 原子交换/累加（grp24=0x38，bit23=1）
-        else if (i >> 24) & 0x3F == 0x38 && (i >> 23) & 1 == 1 {
+        // SWP/LDADD/LDSET 等 LSE 原子（grp24=0x38，bit21=1，bit11=0 区别于寄存器偏移 LDR/STR(=1)；A/R 位只影响序，忽略）
+        else if (i >> 24) & 0x3F == 0x38 && (i >> 21) & 1 == 1 && (i >> 11) & 1 == 0 {
             let size = (i >> 30) & 3;
-            let t = (i >> 16) & 0x1F; // 结果（旧值）
-            let v = i & 0x1F;         // 操作数
+            let v = (i >> 16) & 0x1F; // 源（写入值）
+            let t = i & 0x1F;         // 结果（旧值）
             let rn = (i >> 5) & 0x1F;
             let addr = self.r_or_sp(rn);
             let sz = bytes_of(size);
             let old = read_int(&mem_read(mem, addr, sz));
-            let nv = if (i >> 10) & 0x3F == 0b100000 {
+            let opc = (i >> 10) & 0x3F;
+            if std::env::var("VELA_SYSTRACE").is_ok() {
+                std::eprintln!("SWPLD addr={:x} old={:x} opc={:o} size={} pc={:#x}", addr, old, opc, size, pc);
+            }
+            let nv = if opc == 0b100000 {
                 self.r(v) // SWP
-            } else if (i >> 10) & 0x3F == 0b000000 {
-                old.wrapping_add(self.r(v)) // LDADD
             } else {
-                panic!("LSE atomic opcode {:#x} insn={:#x}", (i >> 10) & 0x3F, i)
+                // LDADD/LDCLR/LDEOR/LDSET/LDMAX/LDMIN/LDUMAX/LDUMIN（按 32/16/8 位宽度截断）
+                let sv = if size == 3 { self.r(v) } else if size == 2 { self.r(v) & 0xFFFF_FFFF } else if size == 1 { self.r(v) & 0xFFFF } else { self.r(v) & 0xFF };
+                let oldn = old;
+                // 有符号 min/max：按操作数宽度符号扩展后再比较；无符号比较前 oldn 也要按宽度掩码
+                let sex = |x: u64| -> i64 {
+                    match size { 2 => x as u32 as i32 as i64, 1 => x as u16 as i16 as i64, 0 => x as u8 as i8 as i64, _ => x as i64 }
+                };
+                let res: u64 = match opc {
+                    0b000000 => oldn.wrapping_add(sv),                 // LDADD
+                    0b000100 => oldn & !sv,                            // LDCLR
+                    0b001000 => oldn ^ sv,                             // LDEOR
+                    0b001100 => oldn | sv,                             // LDSET
+                    0b010000 => { let (a, b) = (sex(oldn), sex(sv)); if a < b { oldn } else { sv } }          // LDMAX
+                    0b010100 => { let (a, b) = (sex(oldn), sex(sv)); if a > b { oldn } else { sv } }          // LDMIN
+                    0b011000 => { let m = if size==3 {!0u64} else if size==2 {0xFFFF_FFFF} else if size==1 {0xFFFF} else {0xFF}; if (oldn & m) < sv { oldn & m } else { sv } },     // LDUMAX
+                    0b011100 => { let m = if size==3 {!0u64} else if size==2 {0xFFFF_FFFF} else if size==1 {0xFFFF} else {0xFF}; if (oldn & m) > sv { oldn & m } else { sv } },     // LDUMIN
+                    _ => panic!("LSE atomic opcode {:#x} insn={:#x}", opc, i),
+                };
+                let m: u64 = match size { 3 => !0u64, 2 => 0xFFFF_FFFF, 1 => 0xFFFF, _ => 0xFF };
+                (res & m) | (oldn & !m)
             };
+            if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[LSE] pc={:#x} insn={:#x} t={} v={} addr={:#x} old={:#x} nv={:#x}", pc, i, t, v, addr, old, nv); }
             let nb = nv.to_le_bytes();
             mem.write(addr, &nb[..sz]);
+            if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             match size {
                 3 => self.w(t, old),
                 2 => self.w32(t, old as u32),
@@ -1406,10 +1453,26 @@ impl Cpu {
             }
         }
         // 独占/顺序 load-store：LDXR/LDAXR/LDAR (L=1)、STXR/STLXR/STLR (L=0)
-        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && (i >> 10) & 0x3F == 0b111111 {
-            // CAS/CASA/CASL/CASAL（LSE）：qemu 实测字段——比较/结果寄存器在 bits20-16，新值在 bits4-0
+        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && (i >> 16) & 0x1F == 0x1F {
+            // LDAR/LDARB/LDARH（bit23=1,bit21=1,bits20-16=11111）：普通 acquire 加载
             let size = (i >> 30) & 3;
-            let t = (i >> 16) & 0x1F; // 比较/结果
+            let rt = i & 0x1F;
+            let rn = (i >> 5) & 0x1F;
+            let addr = self.r_or_sp(rn);
+            let v = read_int(&mem_read(mem, addr, bytes_of(size)));
+            match size {
+                3 => self.w(rt, v),
+                2 => self.w32(rt, v as u32),
+                1 => self.w(rt, v & 0xFFFF),
+                _ => self.w(rt, v & 0xFF),
+            }
+        }
+        else if (i >> 24) & 0x3F == 8 && (i >> 21) & 1 == 1 && (i >> 16) & 0x1F != 0x1F {
+            // CAS/CASA/CASL/CASAL（LSE，全尺寸）。qemu 对拍实锤字段：
+            // bits20-16 = 期望值/旧值结果（casa x0,x1,[x2] 中 x0=expected），
+            // bits4-0 = 相等时写入的新值（x1=new）。与 SWP/LDADD 的字段分工不同！
+            let size = (i >> 30) & 3;
+            let t = (i >> 16) & 0x1F; // 期望/结果
             let v = i & 0x1F;         // 新值
             let rn = (i >> 5) & 0x1F;
             let addr = self.r_or_sp(rn);
@@ -1417,11 +1480,12 @@ impl Cpu {
             let old = read_int(&mem_read(mem, addr, sz));
             let cmpv = if size == 3 { self.r(t) } else if size == 2 { self.r(t) & 0xFFFF_FFFF } else if size == 1 { self.r(t) & 0xFFFF } else { self.r(t) & 0xFF };
             if std::env::var("VELA_SYSTRACE").is_ok() {
-                std::eprintln!("CAS addr={:x} old={:x} cmpv={:x} eq={}", addr, old, cmpv, cmpv == old);
+                std::eprintln!("CAS addr={:x} old={:x} cmpv={:x} eq={} pc={:#x} lr={:#x}", addr, old, cmpv, cmpv == old, pc, self.x[30]);
             }
             if cmpv == old {
-                let nb = self.r(v).to_le_bytes();
-                mem.write(addr, &nb[..sz]);
+                let nv = self.r(v);
+                let nb: Vec<u8> = if size == 3 { nv.to_le_bytes().to_vec() } else if size == 2 { (nv as u32).to_le_bytes().to_vec() } else if size == 1 { (nv as u16).to_le_bytes().to_vec() } else { vec![nv as u8] };
+                mem.write(addr, &nb);
             }
             match size {
                 3 => self.w(t, old),
@@ -1439,7 +1503,7 @@ impl Cpu {
             let rt = i & 0x1F;
             let addr = self.r_or_sp(rn);
             if std::env::var("VELA_SYSTRACE").is_ok() {
-                std::eprintln!("XA addr={:x} l={} size={} rt={}", addr, l, size, rt);
+                std::eprintln!("XA addr={:x} l={} size={} rt={} pc={:#x}", addr, l, size, rt, pc);
             }
             if l == 1 {
                 let b = mem_read(mem, addr, bytes_of(size));
@@ -1453,7 +1517,9 @@ impl Cpu {
             } else {
                 let mut b = self.r(rt).to_le_bytes().to_vec();
                 b.truncate(bytes_of(size));
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[STXR] pc={:#x} addr={:#x}", pc, addr); }
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
                 // STXR/STLXR：Rs=0 表示成功（单线程恒成功）
                 if rs != 0x1F {
                     self.w32(rs, 0);
@@ -1737,6 +1803,24 @@ impl Cpu {
             }
             self.q[rd as usize] = d;
         }
+        // 标量位移（立即数）：SSHR/USHR (scalar, bit28=1)
+        else if (i & 0xFF80_0C00) == 0x7F00_0400 || (i & 0xFF80_0C00) == 0x5F00_0400 {
+            let u = (i >> 29) & 1;
+            let immh = (i >> 19) & 0xF;
+            let imm7 = (i >> 16) & 0x7F; // immh:immb
+            let opcode = (i >> 10) & 0x3F;
+            let rn = (i >> 5) & 0x1F;
+            let rd = i & 0x1F;
+            if opcode == 0b000001 && immh >= 8 { // 64-bit 标量
+                let shift = 128 - ((immh as usize) << 3 | imm7 as usize);
+                let v = self.q[rn as usize][0];
+                let r = if u == 1 { v >> shift } else { ((v as i64) >> shift) as u64 };
+                self.q[rd as usize][0] = r;
+                self.q[rd as usize][1] = 0;
+            } else {
+                panic!("scalar shift unimplemented opcode={:#x} immh={:#x} insn={:#x}", opcode, immh, i);
+            }
+        }
         // // 向量位移（立即数）：SSHR/USHR (op=000001)、SHRN/USHLL 类 (op=100001)
         else if i & 0x9F80_0C00 == 0x0F00_0400 {
             let q = (i >> 30) & 1;
@@ -1936,7 +2020,7 @@ impl Cpu {
             self.q[rd as usize][1] = u64::from_le_bytes(out[8..16].try_into().unwrap());
         }
         // FMOV（通用寄存器 ↔ SIMD 标量 64 位）
-        else if i & 0xFFE0_FC00 == 0x9E60_0000 {
+        else if i & 0xFFE0_FC00 == 0x9E60_0000 && matches!((i >> 16) & 0x3F, 0x26 | 0x27) {
             let rd = i & 0x1F;
             let rn = (i >> 5) & 0x1F;
             if d_to_gp(i) {
@@ -2047,8 +2131,23 @@ impl Cpu {
                     0b0111 => { let mn = |a: f64, b: f64| if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) };
                                 if ftype == 1 { wr_d(self, rd, mn(v_rn(), v_rm())) } else { wr_s(self, rd, mn(s_rn() as f64, s_rm() as f64) as f32) } }  // FMINNM
                     0b1000 => { if ftype == 1 { wr_d(self, rd, -(v_rn() * v_rm())) } else { wr_s(self, rd, -(s_rn() * s_rm())) } } // FNMUL
-                    0b1101 => { // FABD：绝对差（gcc/libm 向量化路径）
-                        if ftype == 1 { wr_d(self, rd, (v_rn() - v_rm()).abs()) } else { wr_s(self, rd, (s_rn() - s_rm()).abs()) }
+                    0b1101 => {
+                        if (i >> 10) & 1 == 1 {
+                            // FABD：绝对差（gcc/libm 向量化路径）
+                            if ftype == 1 { wr_d(self, rd, (v_rn() - v_rm()).abs()) } else { wr_s(self, rd, (s_rn() - s_rm()).abs()) }
+                        } else {
+                            // UCVTF/SCVTF (scalar, vector-src)：bit29 选无符号/有符号
+                            // 整数位模式在 q[rn] 低 64/32 位 → 浮点（python hashtable_rehash 用）
+                            let uu = (i >> 29) & 1;
+                            if std::env::var("VELA_IMMDBG").is_ok() { eprintln!("[UCVTFs] rn={} rd={} srcbits={:#x}", rn, rd, self.q[rn as usize][0]); }
+                            if ftype == 1 {
+                                let v = if uu == 1 { self.q[rn as usize][0] as u64 as f64 } else { self.q[rn as usize][0] as i64 as f64 };
+                                wr_d(self, rd, v);
+                            } else {
+                                let v = if uu == 1 { (self.q[rn as usize][0] as u32) as u64 as f32 } else { (self.q[rn as usize][0] as u32) as i32 as f32 };
+                                wr_s(self, rd, v);
+                            }
+                        }
                     }
                     0b1011 => {
                         // ADDP scalar：q[rn] 低/高两半相加（此表内 0b1011 只此一种，
@@ -2142,40 +2241,40 @@ impl Cpu {
                             wr_s(self, rd, src);
                         }
                     }
-                    0x1E => { // FCVTAS（就近远离零舍入转整数，glibc printf/strtod 用）
+                    0x1E => { // FCVTAS（就近远离零舍入转整数，glibc printf/strtod 用）——源是 Rn（FP 寄存器）！
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd() as i64 as u64) } else { self.w32(rd, v_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, v_rn() as i64 as u64) } else { self.w32(rd, v_rn() as i32 as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as i64 as u64) } else { self.w32(rd, s_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as i64 as u64) } else { self.w32(rd, s_rn() as i32 as u32) }
                         }
                     }
                     0x1F => { // FCVTAU
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd().to_bits()) } else { self.w32(rd, v_rd().to_bits() as u32) }
+                            if sf == 1 { self.w(rd, v_rn().to_bits()) } else { self.w32(rd, v_rn().to_bits() as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as u64) } else { self.w32(rd, s_rd() as u64 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as u64) } else { self.w32(rd, s_rn() as u64 as u32) }
                         }
                     }
                     0x0F => { // FCVTZS 定点变体（rmode=11, bits17-16=11, bits15-10=scale）—— glibc strtod/printf 用
                         let scale = ((i >> 10) & 0x3F) as u32;
-                        let (m, is_d) = if ftype == 1 { (v_rd(), true) } else { (s_rd() as f64, false) };
+                        let (m, is_d) = if ftype == 1 { (v_rn(), true) } else { (s_rn() as f64, false) };
                         let scaled = if scale > 0 { m / (1u64 << scale) as f64 } else { m };
                         let v = scaled as i64 as u64;
                         if is_d { if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as i32 as u32) } }
                         else { if sf == 1 { self.w(rd, v) } else { self.w32(rd, v as i32 as u32) } }
                     }
-                    0x18 => { // FCVTZS（默认 RNE，饱和）
+                    0x18 => { // FCVTZS（默认 RNE，饱和）——源是 Rn！
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd() as i64 as u64) } else { self.w32(rd, v_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, v_rn() as i64 as u64) } else { self.w32(rd, v_rn() as i32 as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as i64 as u64) } else { self.w32(rd, s_rd() as i32 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as i64 as u64) } else { self.w32(rd, s_rn() as i32 as u32) }
                         }
                     }
-                    0x19 => { // FCVTZU
+                    0x19 => { // FCVTZU —— 源是 Rn！
                         if ftype == 1 {
-                            if sf == 1 { self.w(rd, v_rd() as u64) } else { self.w32(rd, v_rd() as u64 as u32) }
+                            if sf == 1 { self.w(rd, v_rn() as u64) } else { self.w32(rd, v_rn() as u64 as u32) }
                         } else {
-                            if sf == 1 { self.w(rd, s_rd() as u64) } else { self.w32(rd, s_rd() as u64 as u32) }
+                            if sf == 1 { self.w(rd, s_rn() as u64) } else { self.w32(rd, s_rn() as u64 as u32) }
                         }
                     }
                     6 => { // FMOV fp→gp
@@ -2375,10 +2474,61 @@ impl Cpu {
                 self.q[rd as usize][k] = v;
             }
         }
-        // stlur/ldlur（RCpc2 LDSTUR，32/64 位）：语义 = 普通非缩放偏移 load/store
-        else if matches!((i >> 22) & 0x3FF, 0x164 | 0x165 | 0x364 | 0x365) {
+        // MOPS（Armv8.7 memcpy/memset）：类 011001、bit10=1；CPY=bits23-22∈{00,01,10}，SET=11。
+        // 字段：dst=bits[4:0]，src/值=bits[20:16]，长度=bits[9:5]
+        else if (i >> 24) & 0x3F == 0b011001 && (i >> 10) & 1 == 1 {
+            let rd = i & 0x1F;          // 目标地址
+            let rs = (i >> 16) & 0x1F;  // 源地址（cpy）/ 值（set）
+            let rm = (i >> 5) & 0x1F;   // 长度
+            if (i >> 22) & 3 == 0b11 {
+                // SET 家族（bits23-22=11，option=bits19-18，10=SETE 反向）：
+                // 规范写回：Xd 推进/后退 n，Xn 不变，Xm 清零
+                let n = self.r(rm) as usize;
+                let d0 = self.r(rd);
+                let pat = self.r(rs).to_le_bytes();
+                let backward = (i >> 18) & 3 == 0b10;
+                if backward {
+                    let mut off = n;
+                    while off > 0 {
+                        let c = off.min(8);
+                        let base = off - c;
+                        mem.write(d0 + base as u64, &pat[..c]);
+                        off -= c;
+                    }
+                    self.set_r_or_sp(rd, d0.wrapping_sub(n as u64));
+                } else {
+                    let mut off = 0usize;
+                    while off < n {
+                        let c = (n - off).min(8);
+                        mem.write(d0 + off as u64, &pat[..c]);
+                        off += c;
+                    }
+                    self.set_r_or_sp(rd, d0.wrapping_add(n as u64));
+                }
+                self.set_r_or_sp(rm, 0);
+            } else if (i >> 19) & 1 == 1 {
+                // CPY 家族（bit19=1，option=bits23-22，10=CPYFE 反向）：
+                // 先整块读后整块写 = memmove 语义（重叠安全）；写回随方向 ±n，Xm 清零
+                let n = self.r(rm) as usize;
+                let d0 = self.r(rd); let s0 = self.r(rs);
+                let backward = (i >> 22) & 3 == 0b10;
+                let mut buf = vec![0u8; n];
+                if n > 0 { mem.read(s0, &mut buf); mem.write(d0, &buf); }
+                if backward {
+                    self.set_r_or_sp(rd, d0.wrapping_sub(n as u64));
+                    self.set_r_or_sp(rs, s0.wrapping_sub(n as u64));
+                } else {
+                    self.set_r_or_sp(rd, d0.wrapping_add(n as u64));
+                    self.set_r_or_sp(rs, s0.wrapping_add(n as u64));
+                }
+                self.set_r_or_sp(rm, 0);
+            }
+            // bit19=0 且非 SET：编码空洞，忽略（不 panic，避免误伤未归档 MOPS 变体）
+        }
+        // stlur/ldlur（RCpc2 LDAPUR/STLUR 全宽度）：类 011001、bit10=0 区别于 MOPS（bit10=1）
+        else if (i >> 24) & 0x3F == 0b011001 && (i >> 10) & 1 == 0 {
             let store = (i >> 22) & 1 == 0;
-            let size = if (i >> 31) & 1 == 1 { 8usize } else { 4 };
+            let size = match (i >> 30) & 3 { 0 => 1usize, 1 => 2, 2 => 4, _ => 8 };
             let imm = ((i >> 12) & 0x1FF) as u64;
             let imm = if imm & 0x100 != 0 { imm | !0x1FF } else { imm }; // 符号扩展 9 位
             let rn = (i >> 5) & 0x1F;
@@ -2388,6 +2538,7 @@ impl Cpu {
                 let v = self.x[rt as usize];
                 let b = v.to_le_bytes()[..size].to_vec();
                 mem.write(addr, &b);
+                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
             } else {
                 let mut b = vec![0u8; size];
                 mem.read(addr, &mut b);

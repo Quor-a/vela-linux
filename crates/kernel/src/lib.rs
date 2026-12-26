@@ -334,6 +334,18 @@ impl Memory {
         if std::env::var("VELA_SYSTRACE").is_ok() {
             std::eprintln!("[wraw] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
         }
+        if std::env::var("VELA_WPROBE").is_ok() {
+            let start = addr & !(PAGE - 1);
+            let mut a = start;
+            while a < addr + buf.len() as u64 {
+                for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
+                    if a <= pa && pa + 8 <= a + PAGE {
+                        std::eprintln!("[WPRAW] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
+                    }
+                }
+                a += PAGE;
+            }
+        }
         if !self.native.is_empty() {
             if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + buf.len() as u64 - 1)) {
                 if h1 - h0 == buf.len() as u64 - 1 {
@@ -366,6 +378,8 @@ impl Memory {
     fn page(&self, idx: u64) -> Option<&[u8; PAGE as usize]> {
         self.pages.get(&idx).map(|p| &**p)
     }
+    /// 探针辅助
+fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= addr + len as u64 && (pa - addr) as usize + 8 <= len }
     /// 跨页安全读
     pub fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
         if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
@@ -392,10 +406,27 @@ impl Memory {
             }
             done += n;
         }
+        if std::env::var("VELA_RPROBE").is_ok() {
+            for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
+                if addr <= pa && addr + len as u64 > pa && Self::off8_ok(addr, len, pa) {
+                    let off = (pa - addr) as usize;
+                    let mut t = [0u8; 8];
+                    t.copy_from_slice(&out[off..off+8]);
+                    let v = u64::from_le_bytes(t);
+                    if v != 0 {
+                        std::eprintln!("[RP] addr={:#x} v={:#x}", pa, v);
+                    }
+                }
+            }
+        }
         out
     }
     /// 跨页安全写
+    #[track_caller]
     pub fn write_bytes(&mut self, addr: u64, buf: &[u8]) {
+        if std::env::var("VELA_WMEM").is_ok() && addr >= 0x7efc00000 && addr < 0x7efe00000 {
+            std::eprintln!("[KWR] addr={:#x} len={} head={:02x?} site={}", addr, buf.len(), &buf[..buf.len().min(8)], std::panic::Location::caller());
+        }
         let watch = std::env::var("VELA_WATCH").ok();
 if let Some(w) = &watch {
     let mut it = w.split(':');
@@ -427,6 +458,31 @@ if let Some(w) = &watch {
             let n = ((PAGE as usize) - in_page).min(buf.len() - done);
             let idx = a / PAGE;
             let pg = self.page_mut(idx);
+            if std::env::var("VELA_WPROBE").is_ok() {
+                let base = idx * PAGE;
+                for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
+                    if base <= pa && pa + 8 <= base + PAGE {
+                        let off = (pa - base) as usize;
+                        let mut t = [0u8; 8];
+                        let lo = off.max(in_page);
+                        let hi = (off + 8).min(in_page + n);
+                        if hi > lo { t[..hi - lo].copy_from_slice(&pg[lo..hi]); }
+                        let pre = t;
+                        let mut post = [0u8; 8];
+                        for i in 0..8 {
+                            let ga = pa + i as u64;
+                            if ga >= addr && ga < addr + buf.len() as u64 {
+                                post[i] = buf[(ga - addr) as usize];
+                            } else { post[i] = t[i]; }
+                        }
+                        let vpre = u64::from_le_bytes(pre);
+                        let vpost = u64::from_le_bytes(post);
+                        if vpre != 0 || vpost != 0 {
+                            std::eprintln!("[WP] addr={:#x} pre={:#x} post={:#x}", pa, vpre, vpost);
+                        }
+                    }
+                }
+            }
             pg[in_page..in_page + n].copy_from_slice(&buf[done..done + n]);
             done += n;
         }
@@ -536,6 +592,8 @@ pub struct Process {
     pub stack_top: u64,
     brk: u64,
     mmap_top: u64,
+    /// VMA 记录 (start, end)（页对齐，升序）：mmap 分配避让 + MAP_FIXED_NOREPLACE 检查
+    vmas: Vec<(u64, u64)>,
     fds: HashMap<i32, u32>, // 宿主 fd -> 引用计数（fork 共享宿主 fd，归零才 close）
     pub fdmap: HashMap<i32, i32>, // guest fd -> 宿主 fd（dup/重定向语义）
     last_gfd: Option<i32>,
@@ -548,6 +606,8 @@ pub struct Process {
     restorers: [u64; 65], // 已跟踪 fd（0/1/2 直通）
     root: PathBuf,         // rootfs 根目录（guest / 的宿主映射）
     cwd: String,           // guest 当前目录（rootfs 内路径）
+    /// /proc/self/exe 应返回的宿主路径（对齐 qemu-user 行为：guest 二进制的宿主绝对路径）
+    exe_host_path: String,
     /// 子进程保存的宿主 fd0/1/2 快照（退出时恢复，防重定向泄漏到父进程）
     child_saved_fds: Option<[i32; 3]>,
     /// 进程已退出（防再次调度）
@@ -669,7 +729,11 @@ impl Process {
             (13, 0),                  // AT_GID
             (14, 0),                  // AT_EGID
             (15, 0),                  // AT_HWCAP? 实际 hwcap 编号是 16
-            (16, 0),                  // AT_HWCAP
+            // 只宣称 vela CPU 引擎真正实现的特性（Appine 交集法）：
+            // fp(1<<0) asimd(1<<1) atomics/LSE(1<<8)。注意 bit22=HWCAP_SVE 绝不能设
+            (16, 0x0000_0103),        // AT_HWCAP
+            // MOPS(1<<27)：SETP/CPY 已按规范实现
+            (26, 0x0800_0000),        // AT_HWCAP2
             (17, 100),                // AT_CLKTCK
             (23, 0),                  // AT_SECURE
             (25, rand_ptr),           // AT_RANDOM
@@ -717,6 +781,7 @@ impl Process {
             dead: false,
             brk: (brk_start + PAGE - 1) & !(PAGE - 1),
             mmap_top: MMAP_TOP,
+            vmas: Vec::new(),
             nb_fds: std::collections::HashSet::new(),
             fds: HashMap::new(),
             fdmap: { let mut m = HashMap::new(); for i in 0..3 { m.insert(i, i); } m },
@@ -738,6 +803,15 @@ impl Process {
             sigactions: [0u64; 65],
             restorers: [0u64; 65],
             root: root.clone(),
+            exe_host_path: {
+                // 对齐 qemu-user：/proc/self/exe = guest 二进制的宿主绝对路径
+                let a0 = argv.first().cloned().unwrap_or_default();
+                if a0.starts_with('/') {
+                    format!("{}{}", root.display(), a0)
+                } else {
+                    std::env::current_dir().map(|d| format!("{}/{}", d.display(), a0)).unwrap_or(a0)
+                }
+            },
         }
     }
 
@@ -828,7 +902,7 @@ impl Process {
     /// CPU 访存故障 → SIGSEGV（有 handler 则投递，否则终止）
     pub fn on_cpu_fault(&mut self, cpu: &mut vela_cpu::Cpu, addr: u64) {
         if std::env::var("VELA_SYSTRACE").is_ok() {
-            std::eprintln!("[sigsegv] pid={} addr={:#x} pc={:#x}", self.pid, addr, cpu.pc);
+            std::eprintln!("[sigsegv] pid={} addr={:#x} pc={:#x} insn={:#010x} sp={:#x} x0={:#x} x1={:#x} x2={:#x}", self.pid, addr, cpu.pc, u32::from_le_bytes(self.mem.read_bytes(cpu.pc,4).try_into().unwrap_or([0;4])), cpu.sp, cpu.x[0], cpu.x[1], cpu.x[2]);
         }
         let h = self.sigactions[11];
         if h != 0 {
@@ -965,6 +1039,12 @@ impl Process {
             }
             match num {
             SYS_EXIT_GROUP => {
+                if std::env::var("VELA_EXITDUMP").is_ok() {
+                    for pa in [0x7eff5bbb8u64, 0x7eff5bbc0, 0x7eff5bbbb, 0x7efe4efe5] {
+                        let b = self.mem.read_bytes(pa, 24);
+                        std::eprintln!("[XD] {:#x} = {:02x?}", pa, b);
+                    }
+                }
                 let c0 = a(0) as i64;
                 cpu.exit_code = Some(c0);
                 self.dead = true;
@@ -1032,6 +1112,7 @@ impl Process {
                 } else {
                     // CHILD_CLEARTID：写 0 并 futex 唤醒 join 者
                     if let Some(addr) = self.cleartid.remove(&tid) {
+                        if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[thread-exit] tid={} cleartid={:#x}", tid, addr); }
                         self.mem.write_bytes(addr, &0u64.to_le_bytes());
                         if let Some(q) = self.futexes.get_mut(&addr) {
                             self.futex_woken.extend(q.drain(..));
@@ -1055,6 +1136,12 @@ impl Process {
                     snap.x[0] = 0;
                     if flags & 0x0008_0000 != 0 { snap.tpidr = a(3); } // CLONE_SET_TLS
                     if flags & 0x0010_0000 != 0 { self.mem.write_bytes(a(2), &tid.to_le_bytes()); } // PARENT_SETTID
+                    if std::env::var("VELA_SYSTRACE").is_ok() {
+                        let mut buf = [0u8; 8];
+                        self.mem.read(a(2), &mut buf);
+                        std::eprintln!("[clone] tid={} tls={:#x} a2={:#x} a3={:#x} a4={:#x} readback={:?}", tid, snap.tpidr, a(2), a(3), a(4), &buf);
+                    }
+                    if flags & 0x0100_0000 != 0 { self.mem.write_bytes(a(4), &tid.to_le_bytes()); } // CHILD_SETTID：glibc pd->tid 靠它（join 读这个字段）
                     if flags & 0x0020_0000 != 0 { self.cleartid.insert(tid, a(4)); } // CHILD_CLEARTID
                     self.live_threads.push(tid);
                     self.thread_pending.push(ThreadSpawn { tid, snap });
@@ -1088,6 +1175,7 @@ impl Process {
                         child_saved_fds: Some(saved),
                         dead: false,
                         brk: self.brk, mmap_top: self.mmap_top,
+                        vmas: self.vmas.clone(),
                         fds: self.fds.clone(),
                         fdmap: self.fdmap.clone(),
                         last_gfd: None,
@@ -1096,6 +1184,7 @@ impl Process {
                         sigactions: self.sigactions,
                         restorers: self.restorers,
                         root: self.root.clone(),
+                        exe_host_path: self.exe_host_path.clone(),
                         pid: child_pid,
                         children: Vec::new(),
                         thread_pending: Vec::new(),
@@ -1185,6 +1274,10 @@ impl Process {
                     cpu.blocked = true;
                     return 0;
                 }
+                if r == -1 && werr != 0 {
+                    // 错误返回负 errno（裸 -1 会被解释成 EPERM）
+                    return -(werr as i64);
+                }
                 r
             }
             SYS_WRITEV => {
@@ -1217,6 +1310,10 @@ impl Process {
                     self.mem.write_bytes(a(1), &buf[..r as usize]);
                 }
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if r == -1 && err != 0 && !(err == 11 && self.pipes.contains(&fd)) {
+                    // Linux 语义：错误必须返回负 errno（裸 -1 会被 musl/glibc 解释成 EPERM）
+                    return -(err as i64);
+                }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[read] fd={} len={} r={} ispipe={} errno={}", fd, len, r, self.pipes.contains(&fd), err);
                 }
@@ -1368,6 +1465,11 @@ impl Process {
             SYS_BRK => {
                 let req = a(0);
                 if req != 0 {
+                    // 上限：brk 区最多 256MiB（超过报失败返回当前断点，glibc/malloc 会转 mmap）
+                    if req > self.brk && req > (self.brk & !0xFFFF) + (256 << 20) {
+                        if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] brk req={:#x} 超限拒绝", req); }
+                        return self.brk as i64;
+                    }
                     let old = self.brk & !(PAGE - 1);
                     if req > self.brk {
                         self.mem.map(old, (req & !(PAGE - 1)) - old + PAGE, 3);
@@ -1380,19 +1482,77 @@ impl Process {
                 self.brk as i64
             }
             SYS_MMAP => {
-                // aarch64: (addr, len, prot, flags, fd, off)
+                // aarch64: (addr, len, prot, prot, flags, fd, off) → flags=a(3)
                 let flags = a(3);
                 let len = (a(1) + PAGE - 1) & !(PAGE - 1);
                 let gprot = ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8);
+                // 与既有 VMA 是否重叠
+                let overlaps = |vmas: &[(u64, u64)], s: u64, e: u64| -> bool {
+                    vmas.iter().any(|(vs, ve)| s < *ve && *vs < e)
+                };
                 let ret = if flags & 0x10 != 0 && a(0) != 0 {
                     let fixed = a(0) & !(PAGE - 1);
+                    // MAP_FIXED_NOREPLACE(0x100000)：重叠必须报 EEXIST
+                    if flags & 0x100000 != 0 && overlaps(&self.vmas, fixed, fixed + len) {
+                        return -17; // EEXIST
+                    }
                     self.mem.unmap(fixed, len); // MAP_FIXED 先拆旧映射（新映射内容 = 文件数据/零）
+                    // MAP_FIXED 覆盖中间时必须拆分 VMA（整段丢弃会让上层的洞"消失"，
+                    // 之后 mmap(NULL) 会把新对象叠到仍然有效的映射上 —— libc 覆盖 libm 的根因）
+                    {
+                        let mut split: Vec<(u64, u64)> = Vec::new();
+                        self.vmas.retain(|(vs, ve)| {
+                            let (vs, ve) = (*vs, *ve);
+                            if fixed < ve && vs < fixed + len {
+                                if vs < fixed { split.push((vs, fixed)); }
+                                if ve > fixed + len { split.push((fixed + len, ve)); }
+                                false
+                            } else { true }
+                        });
+                        self.vmas.extend(split);
+                    }
                     fixed
                 } else {
-                    self.mmap_top -= len;
-                    self.mmap_top
+                    // 无提示：自顶向下找第一个无重叠的空洞（2MiB 大分配做对齐，
+                    // 模拟 glibc/内核的 canonical 布局，避免 pymalloc arena 撞已映射区）
+                    let align: u64 = if len >= (2 << 20) { (2 << 20) - 1 } else { PAGE - 1 };
+                    let mut cand = self.mmap_top.saturating_sub(len) & !align;
+                    if std::env::var("VELA_SYSTRACE").is_ok() {
+                        std::eprintln!("[mmap-alloc] top={:#x} len={:#x} cand0={:#x} vmas={:?}", self.mmap_top, len, cand, self.vmas);
+                    }
+                    let mut guard = 0u32;
+                    loop {
+                        // 找与 [cand, cand+len) 相交的所有 VMA，取其中【最低】的起点
+                        // 作为新上界（自顶向下：整段必须落在所有障碍之下）
+                        let mut floor: Option<u64> = None;
+                        for (vs, ve) in &self.vmas {
+                            if cand < *ve && *vs < cand + len {
+                                floor = Some(floor.map_or(*vs, |f: u64| f.min(*vs)));
+                            }
+                        }
+                        if cand < self.brk + (256 << 20) && cand + len > self.brk {
+                            let b = self.brk + (256 << 20);
+                            floor = Some(floor.map_or(b, |f: u64| f.min(b)));
+                        }
+                        match floor {
+                            None => break,
+                            Some(f) => {
+                                if f <= align { return -12; } // ENOMEM
+                                let nc = (f & !align).saturating_sub(len) & !align;
+                                if nc >= cand { return -12; } // 无法继续下移，防死循环
+                                cand = nc;
+                                guard += 1;
+                                if guard > 10000 { return -12; } // ENOMEM
+                            }
+                        }
+                    }
+                    self.mmap_top = cand + len;
+                    cand
                 };
                 self.mem.map(ret, len, gprot);
+                // 登记非重叠 VMA（MAP_FIXED 覆盖段已在上面清掉）
+                self.vmas.push((ret, ret + len));
+                self.vmas.sort();
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[mmap] ret={:#x} len={:#x} prot={:#x} flags={:#x} fd={} off={:#x}", ret, len, gprot, flags, a(4), a(5));
                 }
@@ -1409,7 +1569,26 @@ impl Process {
                 }
                 ret as i64
             }
-            SYS_MUNMAP => { self.mem.unmap(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1)); 0 }
+            SYS_MUNMAP => {
+                let start = a(0) & !(PAGE - 1);
+                let len = (a(1) + PAGE - 1) & !(PAGE - 1);
+                self.mem.unmap(start, len);
+                // munmap 覆盖中间时同样要拆分，而不是整段丢弃
+                {
+                    let end = start + len;
+                    let mut split: Vec<(u64, u64)> = Vec::new();
+                    self.vmas.retain(|(vs, ve)| {
+                        let (vs, ve) = (*vs, *ve);
+                        if start < ve && vs < end {
+                            if vs < start { split.push((vs, start)); }
+                            if ve > end { split.push((end, ve)); }
+                            false
+                        } else { true }
+                    });
+                    self.vmas.extend(split);
+                }
+                0
+            }
             SYS_MPROTECT => {
                 let np = ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8);
                 if std::env::var("VELA_SYSTRACE").is_ok() {
@@ -1788,6 +1967,7 @@ impl Process {
                 self.mem = np.mem;
                 self.brk = np.brk;
                 self.mmap_top = np.mmap_top;
+                self.vmas = np.vmas;
                 self.entry = np.entry;
                 self.stack_top = np.stack_top;
                 // POSIX：exec 后已装信号处理器复位为默认；蹦床地址随旧镜像失效
@@ -2210,9 +2390,13 @@ impl Process {
                 // /proc/self/exe → 宿主侧真实 ELF 路径（glibc _dl_get_origin 断言首字节为 '/'）
                 let path = self.mem.read_cstr(a(1));
                 let target = if path == "/proc/self/exe" {
-                    std::env::current_exe()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| "/proc/self/exe".to_string())
+                    if !self.exe_host_path.is_empty() {
+                        self.exe_host_path.clone()
+                    } else {
+                        std::env::current_exe()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| "/proc/self/exe".to_string())
+                    }
                 } else {
                     String::new()
                 };
