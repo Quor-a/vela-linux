@@ -433,9 +433,26 @@ if let Some(w) = &watch {
     let ws: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
     let we: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
     if addr >= ws && addr + (buf.len() as u64) <= we {
-        std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?}", addr, buf.len(), &buf[..buf.len().min(16)]);
+        std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?} step={} pc={:#x}", addr, buf.len(), &buf[..buf.len().min(16)], vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
+        if let Some(wv) = std::env::var("VELA_WATCHV").ok() {
+            if let Ok(mut val) = u64::from_str_radix(wv.trim_start_matches("0x"), 16) {
+                let mut b = [0u8; 8];
+                let n = buf.len().min(8);
+                // 值匹配：取 buf 尾部 8 字节（LE 存储时低地址在前），尝试两种对齐
+                for off in 0..n.max(1) {
+                    if n == 8 {
+                        b.copy_from_slice(&buf[..8]);
+                        let v = u64::from_le_bytes(b);
+                        if v == val {
+                            std::eprintln!("WATCHV write addr={:#x} val={val:#x} step={} pc={:#x}", addr, vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         if !self.native.is_empty() {
             if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + buf.len() as u64 - 1)) {
                 if h1 - h0 == buf.len() as u64 - 1 {
@@ -2404,7 +2421,9 @@ impl Process {
                     std::eprintln!("READLINKAT path={} target={} ret", path, target);
                 }
                 if target.is_empty() {
-                    ENOENT
+                    // 非符号链接返回 EINVAL（glibc realpath 检查 errno==EINVAL 才继续）
+                    let hp = self.host_path(&path);
+                    if std::path::Path::new(&hp).symlink_metadata().is_ok() { EINVAL } else { ENOENT }
                 } else {
                     let n = (a(3) as usize).min(target.len());
                     self.mem.write_bytes(a(2), &target.as_bytes()[..n]);
@@ -2453,9 +2472,11 @@ impl Process {
                 8
             }
             SYS_GETCWD => {
+                // Linux 语义：成功返回拷贝的字节数（含 NUL），不是缓冲区指针
+                if std::env::var("VELA_TRACE").is_ok() { eprintln!("[getcwd] cwd={:?}", self.cwd); }
                 let s = format!("{}\0", self.cwd);
                 self.mem.write_bytes(a(0), s.as_bytes());
-                a(0) as i64
+                s.len() as i64
             }
             _ => {
                 eprintln!("[vela-kernel] unimplemented syscall {} at pc={:#x}", num, cpu.pc);

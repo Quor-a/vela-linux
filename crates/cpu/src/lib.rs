@@ -31,6 +31,9 @@ impl GuestMem for Vec<u8> {
 
 /// CPU 状态：31 个通用寄存器（x0..x30，x31 语义上由 sp/zr 承担）、
 /// SP、PC、NZCV 标志位。
+pub static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct Cpu {
     pub x: [u64; 31],   // x0..x30
     pub sp: u64,
@@ -117,6 +120,8 @@ impl Cpu {
         } else { Vec::new() };
         loop {
             steps += 1;
+            STEP.store(steps, std::sync::atomic::Ordering::Relaxed);
+            PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
             if std::env::var("VELA_IMMDBG2").is_ok() && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
                 let mut tmp = [0u8; 8]; let mut tp = [0u8; 8];
                 mem.read(self.x[0], &mut tmp);
@@ -145,7 +150,7 @@ impl Cpu {
             let mut insn = [0u8; 4];
             mem.read(self.pc, &mut insn);
             let i = u32::from_le_bytes(insn);
-            if trace {
+            if trace && steps > { std::env::var("VELA_TRACE_FROM").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) } {
                 eprintln!(
                 "	PC={:#x} I={:#010x}	R={:02x?}	f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
                 self.pc, i, self.x,
@@ -1242,8 +1247,9 @@ impl Cpu {
                     let disp = sign_extend(((i >> 12) & 0x1FF) as i64, 9);
                     ((self.r_or_sp(rn) as i64 + disp) as u64, 0i64)
                 } else if mode == 0b01 {
-                    // post-index：用原地址，写回 base+disp（SIMD 为 32）
-                    (self.r_or_sp(rn), 32i64)
+                    // post-index：用原地址，写回 base+imm9（未缩放符号扩展，STR Q,[x],#16 即 +16）
+                    let disp = sign_extend(((i >> 12) & 0x1FF) as i64, 9);
+                    (self.r_or_sp(rn), disp)
                 } else if mode == 0b11 {
                     // pre-index：base+disp，写回 base+disp
                     let disp = sign_extend(((i >> 12) & 0x1FF) as i64, 9);
