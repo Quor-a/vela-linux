@@ -147,8 +147,8 @@ impl Cpu {
             let i = u32::from_le_bytes(insn);
             if trace {
                 eprintln!(
-                "pc={:#x} insn={:#010x} x0={:#x} x4={:#x} x5={:#x} x6={:#x} x1={:#x} x2={:#x} x8={:#x} sp={:#x} lr={:#x} t19={:#x} t20={:#x} t25={:#x} t26={:#x} t27={:#x} t22={:#x} t23={:#x} t24={:#x} t28={:#x} f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
-                self.pc, i, self.x[0], self.x[4], self.x[5], self.x[6], self.x[1], self.x[2], self.x[8], self.sp, self.x[30], self.x[19], self.x[20], self.x[25], self.x[26], self.x[27], self.x[22], self.x[23], self.x[24], self.x[28],
+                "	PC={:#x} I={:#010x}	R={:02x?}	f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?}",
+                self.pc, i, self.x,
                 self.n as u8,
                 self.z as u8,
                 self.c as u8,

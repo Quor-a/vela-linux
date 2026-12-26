@@ -1039,6 +1039,12 @@ impl Process {
             }
             match num {
             SYS_EXIT_GROUP => {
+                if std::env::var("VELA_EXITDUMP").is_ok() {
+                    for pa in [0x7eff5bbb8u64, 0x7eff5bbc0, 0x7eff5bbbb, 0x7efe4efe5] {
+                        let b = self.mem.read_bytes(pa, 24);
+                        std::eprintln!("[XD] {:#x} = {:02x?}", pa, b);
+                    }
+                }
                 let c0 = a(0) as i64;
                 cpu.exit_code = Some(c0);
                 self.dead = true;
@@ -1491,32 +1497,54 @@ impl Process {
                         return -17; // EEXIST
                     }
                     self.mem.unmap(fixed, len); // MAP_FIXED 先拆旧映射（新映射内容 = 文件数据/零）
-                    self.vmas.retain(|(vs, ve)| !(fixed < *ve && *vs < fixed + len));
+                    // MAP_FIXED 覆盖中间时必须拆分 VMA（整段丢弃会让上层的洞"消失"，
+                    // 之后 mmap(NULL) 会把新对象叠到仍然有效的映射上 —— libc 覆盖 libm 的根因）
+                    {
+                        let mut split: Vec<(u64, u64)> = Vec::new();
+                        self.vmas.retain(|(vs, ve)| {
+                            let (vs, ve) = (*vs, *ve);
+                            if fixed < ve && vs < fixed + len {
+                                if vs < fixed { split.push((vs, fixed)); }
+                                if ve > fixed + len { split.push((fixed + len, ve)); }
+                                false
+                            } else { true }
+                        });
+                        self.vmas.extend(split);
+                    }
                     fixed
                 } else {
                     // 无提示：自顶向下找第一个无重叠的空洞（2MiB 大分配做对齐，
                     // 模拟 glibc/内核的 canonical 布局，避免 pymalloc arena 撞已映射区）
                     let align: u64 = if len >= (2 << 20) { (2 << 20) - 1 } else { PAGE - 1 };
                     let mut cand = self.mmap_top.saturating_sub(len) & !align;
+                    if std::env::var("VELA_SYSTRACE").is_ok() {
+                        std::eprintln!("[mmap-alloc] top={:#x} len={:#x} cand0={:#x} vmas={:?}", self.mmap_top, len, cand, self.vmas);
+                    }
                     let mut guard = 0u32;
                     loop {
-                        // 找与 [cand, cand+len) 重叠的障碍，跳到障碍起点之下
-                        let mut hit: Option<u64> = None;
+                        // 找与 [cand, cand+len) 相交的所有 VMA，取其中【最低】的起点
+                        // 作为新上界（自顶向下：整段必须落在所有障碍之下）
+                        let mut floor: Option<u64> = None;
                         for (vs, ve) in &self.vmas {
                             if cand < *ve && *vs < cand + len {
-                                hit = Some(hit.map_or(*vs, |h: u64| h.max(*vs)));
+                                floor = Some(floor.map_or(*vs, |f: u64| f.min(*vs)));
                             }
                         }
-                        let brk_hit = cand < self.brk + (256 << 20) && cand + len > self.brk;
-                        let floor = match (hit, brk_hit) {
-                            (Some(_), _) => hit.unwrap(),
-                            (None, true) => self.brk + (256 << 20),
-                            (None, false) => break,
-                        };
-                        if floor <= len + align { return -12; } // ENOMEM
-                        cand = (floor & !align).saturating_sub(len) & !align;
-                        guard += 1;
-                        if guard > 10000 { return -12; }
+                        if cand < self.brk + (256 << 20) && cand + len > self.brk {
+                            let b = self.brk + (256 << 20);
+                            floor = Some(floor.map_or(b, |f: u64| f.min(b)));
+                        }
+                        match floor {
+                            None => break,
+                            Some(f) => {
+                                if f <= align { return -12; } // ENOMEM
+                                let nc = (f & !align).saturating_sub(len) & !align;
+                                if nc >= cand { return -12; } // 无法继续下移，防死循环
+                                cand = nc;
+                                guard += 1;
+                                if guard > 10000 { return -12; } // ENOMEM
+                            }
+                        }
                     }
                     self.mmap_top = cand + len;
                     cand
@@ -1545,7 +1573,20 @@ impl Process {
                 let start = a(0) & !(PAGE - 1);
                 let len = (a(1) + PAGE - 1) & !(PAGE - 1);
                 self.mem.unmap(start, len);
-                self.vmas.retain(|(vs, ve)| !(start < *ve && *vs < start + len));
+                // munmap 覆盖中间时同样要拆分，而不是整段丢弃
+                {
+                    let end = start + len;
+                    let mut split: Vec<(u64, u64)> = Vec::new();
+                    self.vmas.retain(|(vs, ve)| {
+                        let (vs, ve) = (*vs, *ve);
+                        if start < ve && vs < end {
+                            if vs < start { split.push((vs, start)); }
+                            if ve > end { split.push((end, ve)); }
+                            false
+                        } else { true }
+                    });
+                    self.vmas.extend(split);
+                }
                 0
             }
             SYS_MPROTECT => {
