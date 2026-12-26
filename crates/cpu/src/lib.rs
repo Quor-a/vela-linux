@@ -1420,15 +1420,19 @@ impl Cpu {
                 // LDADD/LDCLR/LDEOR/LDSET/LDMAX/LDMIN/LDUMAX/LDUMIN（按 32/16/8 位宽度截断）
                 let sv = if size == 3 { self.r(v) } else if size == 2 { self.r(v) & 0xFFFF_FFFF } else if size == 1 { self.r(v) & 0xFFFF } else { self.r(v) & 0xFF };
                 let oldn = old;
+                // 有符号 min/max：按操作数宽度符号扩展后再比较；无符号比较前 oldn 也要按宽度掩码
+                let sex = |x: u64| -> i64 {
+                    match size { 2 => x as u32 as i32 as i64, 1 => x as u16 as i16 as i64, 0 => x as u8 as i8 as i64, _ => x as i64 }
+                };
                 let res: u64 = match opc {
                     0b000000 => oldn.wrapping_add(sv),                 // LDADD
                     0b000100 => oldn & !sv,                            // LDCLR
                     0b001000 => oldn ^ sv,                             // LDEOR
                     0b001100 => oldn | sv,                             // LDSET
-                    0b010000 => { let (a, b) = (oldn as i64, sv as i64); if a < b { oldn } else { sv } }          // LDMAX
-                    0b010100 => { let (a, b) = (oldn as i64, sv as i64); if a > b { oldn } else { sv } }          // LDMIN
-                    0b011000 => if oldn < sv { oldn } else { sv },     // LDUMAX
-                    0b011100 => if oldn > sv { oldn } else { sv },     // LDUMIN
+                    0b010000 => { let (a, b) = (sex(oldn), sex(sv)); if a < b { oldn } else { sv } }          // LDMAX
+                    0b010100 => { let (a, b) = (sex(oldn), sex(sv)); if a > b { oldn } else { sv } }          // LDMIN
+                    0b011000 => { let m = if size==3 {!0u64} else if size==2 {0xFFFF_FFFF} else if size==1 {0xFFFF} else {0xFF}; if (oldn & m) < sv { oldn & m } else { sv } },     // LDUMAX
+                    0b011100 => { let m = if size==3 {!0u64} else if size==2 {0xFFFF_FFFF} else if size==1 {0xFFFF} else {0xFF}; if (oldn & m) > sv { oldn & m } else { sv } },     // LDUMIN
                     _ => panic!("LSE atomic opcode {:#x} insn={:#x}", opc, i),
                 };
                 let m: u64 = match size { 3 => !0u64, 2 => 0xFFFF_FFFF, 1 => 0xFFFF, _ => 0xFF };
@@ -2473,32 +2477,50 @@ impl Cpu {
             let rd = i & 0x1F;          // 目标地址
             let rs = (i >> 16) & 0x1F;  // 源地址（cpy）/ 值（set）
             let rm = (i >> 5) & 0x1F;   // 长度
-            if (i >> 22) & 3 != 0b11 {
-                // CPY：bits23-22 = 10（f/m/e 都是正向 memcpy 语义）
+            if (i >> 22) & 3 == 0b11 {
+                // SET 家族（bits23-22=11，option=bits19-18，10=SETE 反向）：
+                // 规范写回：Xd 推进/后退 n，Xn 不变，Xm 清零
                 let n = self.r(rm) as usize;
-                let mut d = self.r(rd); let mut s = self.r(rs);
-                if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[MOPS-COPY] pc={:#x} rd=x{} d={:#x} rs=x{} s={:#x} rm=x{} n={}", pc, rd, d, rs, s, rm, n); }
-                let mut buf = vec![0u8; n];
-                if n > 0 { mem.read(s, &mut buf); mem.write(d, &buf); }
-                self.set_r_or_sp(rd, d.wrapping_add(n as u64));
-                self.set_r_or_sp(rs, s.wrapping_add(n as u64));
-                self.set_r_or_sp(rm, 0);
-            } else {
-                // SET：Xn = 8 字节填充模式，Xm = 字节数（写回不递减 Xm）
-                let n = self.r(rm) as usize;
-                let mut d = self.r(rd);
+                let d0 = self.r(rd);
                 let pat = self.r(rs).to_le_bytes();
-                if std::env::var("VELA_MOPSDBG").is_ok() { std::eprintln!("[MOPS-SET] pc={:#x} rd=x{} d={:#x} rs=x{} rm=x{} n={}", pc, rd, d, rs, rm, n); }
-                let mut off = 0usize;
-                while off < n {
-                    let c = (n - off).min(8);
-                    mem.write(d + off as u64, &pat[..c]);
-                    off += c;
+                let backward = (i >> 18) & 3 == 0b10;
+                if backward {
+                    let mut off = n;
+                    while off > 0 {
+                        let c = off.min(8);
+                        let base = off - c;
+                        mem.write(d0 + base as u64, &pat[..c]);
+                        off -= c;
+                    }
+                    self.set_r_or_sp(rd, d0.wrapping_sub(n as u64));
+                } else {
+                    let mut off = 0usize;
+                    while off < n {
+                        let c = (n - off).min(8);
+                        mem.write(d0 + off as u64, &pat[..c]);
+                        off += c;
+                    }
+                    self.set_r_or_sp(rd, d0.wrapping_add(n as u64));
                 }
-                self.set_r_or_sp(rd, d.wrapping_add(n as u64));
-                self.set_r_or_sp(rs, self.r(rs).wrapping_add(n as u64));
-                self.set_r_or_sp(rm, self.r(rm).wrapping_sub(n as u64));
+                self.set_r_or_sp(rm, 0);
+            } else if (i >> 19) & 1 == 1 {
+                // CPY 家族（bit19=1，option=bits23-22，10=CPYFE 反向）：
+                // 先整块读后整块写 = memmove 语义（重叠安全）；写回随方向 ±n，Xm 清零
+                let n = self.r(rm) as usize;
+                let d0 = self.r(rd); let s0 = self.r(rs);
+                let backward = (i >> 22) & 3 == 0b10;
+                let mut buf = vec![0u8; n];
+                if n > 0 { mem.read(s0, &mut buf); mem.write(d0, &buf); }
+                if backward {
+                    self.set_r_or_sp(rd, d0.wrapping_sub(n as u64));
+                    self.set_r_or_sp(rs, s0.wrapping_sub(n as u64));
+                } else {
+                    self.set_r_or_sp(rd, d0.wrapping_add(n as u64));
+                    self.set_r_or_sp(rs, s0.wrapping_add(n as u64));
+                }
+                self.set_r_or_sp(rm, 0);
             }
+            // bit19=0 且非 SET：编码空洞，忽略（不 panic，避免误伤未归档 MOPS 变体）
         }
         // stlur/ldlur（RCpc2 LDAPUR/STLUR 全宽度）：类 011001、bit10=0 区别于 MOPS（bit10=1）
         else if (i >> 24) & 0x3F == 0b011001 && (i >> 10) & 1 == 0 {

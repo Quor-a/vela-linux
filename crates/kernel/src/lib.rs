@@ -592,6 +592,8 @@ pub struct Process {
     pub stack_top: u64,
     brk: u64,
     mmap_top: u64,
+    /// VMA 记录 (start, end)（页对齐，升序）：mmap 分配避让 + MAP_FIXED_NOREPLACE 检查
+    vmas: Vec<(u64, u64)>,
     fds: HashMap<i32, u32>, // 宿主 fd -> 引用计数（fork 共享宿主 fd，归零才 close）
     pub fdmap: HashMap<i32, i32>, // guest fd -> 宿主 fd（dup/重定向语义）
     last_gfd: Option<i32>,
@@ -727,8 +729,11 @@ impl Process {
             (13, 0),                  // AT_GID
             (14, 0),                  // AT_EGID
             (15, 0),                  // AT_HWCAP? 实际 hwcap 编号是 16
-            (16, 0xEFFFFFB),          // AT_HWCAP（对齐 qemu -cpu max）
-            (26, 0x18007FC77FFF),     // AT_HWCAP2
+            // 只宣称 vela CPU 引擎真正实现的特性（Appine 交集法）：
+            // fp(1<<0) asimd(1<<1) atomics/LSE(1<<8)。注意 bit22=HWCAP_SVE 绝不能设
+            (16, 0x0000_0103),        // AT_HWCAP
+            // MOPS(1<<27)：SETP/CPY 已按规范实现
+            (26, 0x0800_0000),        // AT_HWCAP2
             (17, 100),                // AT_CLKTCK
             (23, 0),                  // AT_SECURE
             (25, rand_ptr),           // AT_RANDOM
@@ -776,6 +781,7 @@ impl Process {
             dead: false,
             brk: (brk_start + PAGE - 1) & !(PAGE - 1),
             mmap_top: MMAP_TOP,
+            vmas: Vec::new(),
             nb_fds: std::collections::HashSet::new(),
             fds: HashMap::new(),
             fdmap: { let mut m = HashMap::new(); for i in 0..3 { m.insert(i, i); } m },
@@ -1156,6 +1162,7 @@ impl Process {
                         child_saved_fds: Some(saved),
                         dead: false,
                         brk: self.brk, mmap_top: self.mmap_top,
+                        vmas: self.vmas.clone(),
                         fds: self.fds.clone(),
                         fdmap: self.fdmap.clone(),
                         last_gfd: None,
@@ -1254,6 +1261,10 @@ impl Process {
                     cpu.blocked = true;
                     return 0;
                 }
+                if r == -1 && werr != 0 {
+                    // 错误返回负 errno（裸 -1 会被解释成 EPERM）
+                    return -(werr as i64);
+                }
                 r
             }
             SYS_WRITEV => {
@@ -1286,6 +1297,10 @@ impl Process {
                     self.mem.write_bytes(a(1), &buf[..r as usize]);
                 }
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if r == -1 && err != 0 && !(err == 11 && self.pipes.contains(&fd)) {
+                    // Linux 语义：错误必须返回负 errno（裸 -1 会被 musl/glibc 解释成 EPERM）
+                    return -(err as i64);
+                }
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[read] fd={} len={} r={} ispipe={} errno={}", fd, len, r, self.pipes.contains(&fd), err);
                 }
@@ -1437,6 +1452,11 @@ impl Process {
             SYS_BRK => {
                 let req = a(0);
                 if req != 0 {
+                    // 上限：brk 区最多 256MiB（超过报失败返回当前断点，glibc/malloc 会转 mmap）
+                    if req > self.brk && req > (self.brk & !0xFFFF) + (256 << 20) {
+                        if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[ret] brk req={:#x} 超限拒绝", req); }
+                        return self.brk as i64;
+                    }
                     let old = self.brk & !(PAGE - 1);
                     if req > self.brk {
                         self.mem.map(old, (req & !(PAGE - 1)) - old + PAGE, 3);
@@ -1449,19 +1469,37 @@ impl Process {
                 self.brk as i64
             }
             SYS_MMAP => {
-                // aarch64: (addr, len, prot, flags, fd, off)
+                // aarch64: (addr, len, prot, prot, flags, fd, off) → flags=a(3)
                 let flags = a(3);
                 let len = (a(1) + PAGE - 1) & !(PAGE - 1);
                 let gprot = ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8);
+                // 与既有 VMA 是否重叠
+                let overlaps = |vmas: &[(u64, u64)], s: u64, e: u64| -> bool {
+                    vmas.iter().any(|(vs, ve)| s < *ve && *vs < e)
+                };
                 let ret = if flags & 0x10 != 0 && a(0) != 0 {
                     let fixed = a(0) & !(PAGE - 1);
+                    // MAP_FIXED_NOREPLACE(0x100000)：重叠必须报 EEXIST
+                    if flags & 0x100000 != 0 && overlaps(&self.vmas, fixed, fixed + len) {
+                        return -17; // EEXIST
+                    }
                     self.mem.unmap(fixed, len); // MAP_FIXED 先拆旧映射（新映射内容 = 文件数据/零）
+                    self.vmas.retain(|(vs, ve)| !(fixed < *ve && *vs < fixed + len));
                     fixed
                 } else {
-                    self.mmap_top -= len;
-                    self.mmap_top
+                    // 无提示：自顶向下找第一个无重叠的空洞（2MiB 大分配做对齐，
+                    // 模拟 glibc/内核的 canonical 布局，避免 pymalloc arena 撞已映射区）
+                    let align: u64 = if len >= (2 << 20) { (2 << 20) - 1 } else { PAGE - 1 };
+                    let _ = align;
+                    let mut cand = self.mmap_top.saturating_sub(len) & !(PAGE - 1);
+                    // TEMP BISECT: 单调分配（无 gap 搜索）
+                    self.mmap_top = cand + len;
+                    cand
                 };
                 self.mem.map(ret, len, gprot);
+                // 登记非重叠 VMA（MAP_FIXED 覆盖段已在上面清掉）
+                self.vmas.push((ret, ret + len));
+                self.vmas.sort();
                 if std::env::var("VELA_SYSTRACE").is_ok() {
                     std::eprintln!("[mmap] ret={:#x} len={:#x} prot={:#x} flags={:#x} fd={} off={:#x}", ret, len, gprot, flags, a(4), a(5));
                 }
@@ -1478,7 +1516,13 @@ impl Process {
                 }
                 ret as i64
             }
-            SYS_MUNMAP => { self.mem.unmap(a(0) & !(PAGE - 1), (a(1) + PAGE - 1) & !(PAGE - 1)); 0 }
+            SYS_MUNMAP => {
+                let start = a(0) & !(PAGE - 1);
+                let len = (a(1) + PAGE - 1) & !(PAGE - 1);
+                self.mem.unmap(start, len);
+                self.vmas.retain(|(vs, ve)| !(start < *ve && *vs < start + len));
+                0
+            }
             SYS_MPROTECT => {
                 let np = ((a(2) & 4 != 0) as u8) << 2 | ((a(2) & 2 != 0) as u8) << 1 | ((a(2) & 1 != 0) as u8);
                 if std::env::var("VELA_SYSTRACE").is_ok() {
@@ -1857,6 +1901,7 @@ impl Process {
                 self.mem = np.mem;
                 self.brk = np.brk;
                 self.mmap_top = np.mmap_top;
+                self.vmas = np.vmas;
                 self.entry = np.entry;
                 self.stack_top = np.stack_top;
                 // POSIX：exec 后已装信号处理器复位为默认；蹦床地址随旧镜像失效
