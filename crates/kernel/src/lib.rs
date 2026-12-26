@@ -246,6 +246,10 @@ pub struct Memory {
     pub stack_top: u64,
     /// 原生直调模式：guest VA == 宿主 VA 的映射区（guest_base, host_ptr, len），按 base 升序
     pub native: Vec<(u64, u64, u64)>,
+    /// 读快路径页缓存：(页号, 页宿主指针)。prot/pages 变更时必须 invalidate。
+    pub rcache: std::cell::Cell<(u64, *const u8)>,
+    /// 写快路径页缓存：页号 -> 页宿主指针
+    pub wcache: std::cell::RefCell<(u64, *mut u8)>,
 }
 
 // 热路径环境开关缓存（write_bytes/read_bytes 每指令调用，env::var 加锁太贵）
@@ -261,7 +265,7 @@ fn envval(name: &str) -> Option<String> {
 }
 impl Memory {
     pub fn new(_base: u64, _size: u64) -> Self {
-        Memory { pages: std::collections::HashMap::new(), prot: std::collections::HashMap::new(), fault: std::cell::Cell::new(None), stack_top: 0, native: Vec::new() }
+        Memory { pages: std::collections::HashMap::new(), prot: std::collections::HashMap::new(), fault: std::cell::Cell::new(None), stack_top: 0, native: Vec::new(), rcache: std::cell::Cell::new((u64::MAX, std::ptr::null())), wcache: std::cell::RefCell::new((u64::MAX, std::ptr::null_mut())) }
     }
     /// 注册一段映射（内容不变；新页为全零）
     pub fn map(&mut self, addr: u64, len: u64, prot: u8) {
@@ -276,8 +280,12 @@ impl Memory {
         let end = (addr + len + PAGE - 1) & !(PAGE - 1);
         let mut i = start;
         while i < end { let idx = i / PAGE; self.prot.remove(&idx); self.pages.remove(&idx); i += PAGE; }
+        self.rcache.set((u64::MAX, std::ptr::null()));
+        *self.wcache.borrow_mut() = (u64::MAX, std::ptr::null_mut());
     }
     pub fn mprotect(&mut self, addr: u64, len: u64, prot: u8) {
+        self.rcache.set((u64::MAX, std::ptr::null()));
+        *self.wcache.borrow_mut() = (u64::MAX, std::ptr::null_mut());
         let start = addr & !(PAGE - 1);
         let end = (addr + len + PAGE - 1) & !(PAGE - 1);
         let mut i = start;
@@ -314,6 +322,17 @@ impl Memory {
         self.native.push((guest_base, host_ptr, len));
         self.native.sort_by_key(|r| r.0);
     }
+    /// 取指快路径：返回该页的宿主指针（页已映射且可读时）。跨页由调用方处理。
+    pub fn page_ro(&self, idx: u64) -> Option<*const u8> {
+        if !self.native.is_empty() {
+            for &(b, h, l) in &self.native {
+                if idx * PAGE >= b && idx * PAGE < b + l {
+                    return Some((h + (idx * PAGE - b)) as *const u8);
+                }
+            }
+        }
+        self.pages.get(&idx).map(|p| p.as_ptr())
+    }
     /// guest 地址 -> 宿主地址
     pub fn native_xlate(&self, addr: u64) -> Option<u64> {
         for &(b, h, l) in &self.native {
@@ -342,16 +361,6 @@ impl Memory {
     }
     /// 内核权威写：绕过权限检查（加载器/mmap 预读写代码段等）
     pub fn write_raw(&mut self, addr: u64, buf: &[u8]) {
-        if std::env::var("VELA_MWATCH").is_ok() {
-            let mw: Vec<(u64, usize)> = std::env::var("VELA_MWATCH").ok()
-                .map(|w| w.split(',').filter_map(|x| { let mut it = x.split(':'); let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?; let l = it.next().and_then(|l| l.parse().ok()).unwrap_or(8); Some((a, l)) }).collect())
-                .unwrap_or_default();
-            for (ma, ml) in &mw {
-                if addr < ma + *ml as u64 && *ma < addr + buf.len() as u64 {
-                    std::eprintln!("[MW-W] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(16)]);
-                }
-            }
-        }
         if std::env::var("VELA_SYSTRACE").is_ok() {
             std::eprintln!("[wraw] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
         }
@@ -405,22 +414,28 @@ fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= add
     /// 跨页安全读（写入调用方缓冲，避免每指令分配）
     pub fn read_into(&self, addr: u64, out: &mut [u8]) {
         let len = out.len();
-        if std::env::var("VELA_MWATCH").is_ok() {
-            let mw: Vec<(u64, usize)> = std::env::var("VELA_MWATCH").ok()
-                .map(|w| w.split(',').filter_map(|x| { let mut it = x.split(':'); let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?; let l = it.next().and_then(|l| l.parse().ok()).unwrap_or(8); Some((a, l)) }).collect())
-                .unwrap_or_default();
-            for (ma, ml) in &mw {
-                if addr < ma + *ml as u64 && *ma < addr + len as u64 {
-                    std::eprintln!("[MW-R] src={:#x} len={:#x} out={:02x?}", addr, len, &out[..out.len().min(16)]);
-                }
-            }
-        }
         if !self.native.is_empty() {
             if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + len as u64 - 1)) {
                 if h1 - h0 == len as u64 - 1 {
                     unsafe { std::ptr::copy_nonoverlapping(h0 as *const u8, out.as_mut_ptr(), len); }
                     return;
                 }
+            }
+        }
+        // 读快路径：整段落在单个缓存/已映射页内直接拷贝
+        if addr + len as u64 <= (addr / PAGE) * PAGE + PAGE {
+            let idx = addr / PAGE;
+            let (cidx, cptr) = self.rcache.get();
+            if cidx == idx && !cptr.is_null() {
+                let off = (addr - idx * PAGE) as usize;
+                unsafe { std::ptr::copy_nonoverlapping(cptr.add(off), out.as_mut_ptr(), len); }
+                return;
+            }
+            if let Some(p) = self.pages.get(&idx) {
+                self.rcache.set((idx, p.as_ptr() as *const u8));
+                let off = (addr - idx * PAGE) as usize;
+                unsafe { std::ptr::copy_nonoverlapping(p.as_ptr().add(off), out.as_mut_ptr(), len); }
+                return;
             }
         }
         if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
@@ -481,41 +496,36 @@ fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= add
     /// 跨页安全写
     #[track_caller]
     pub fn write_bytes(&mut self, addr: u64, buf: &[u8]) {
-        if std::env::var("VELA_F0WATCH").is_ok() {
-            let pat = [0xf0u8; 8];
-            for k in 0..buf.len().saturating_sub(7) {
-                if &buf[k..k+8] == &pat[..] {
-                    std::eprintln!("[F0W] dst={:#x} len={:#x} at={} head={:02x?}", addr, buf.len(), k, &buf[..buf.len().min(24)]);
-                    break;
-                }
-            }
-        }
         if envflag("VELA_WMEM") && addr >= 0x7efc00000 && addr < 0x7efe00000 {
             std::eprintln!("[KWR] addr={:#x} len={} head={:02x?} site={}", addr, buf.len(), &buf[..buf.len().min(8)], std::panic::Location::caller());
         }
-        let watch = envval("VELA_WATCH");
-if let Some(w) = &watch {
-    let mut it = w.split(':');
-    let ws: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-    let we: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-    if addr >= ws && addr + (buf.len() as u64) <= we {
-        std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?} step={} pc={:#x}", addr, buf.len(), &buf[..buf.len().min(16)], vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
-    }
-}
-        if let Some(wv) = envval("VELA_WATCHV") {
-            if let Ok(mut val) = u64::from_str_radix(wv.trim_start_matches("0x"), 16) {
-                let mut b = [0u8; 8];
-                let n = buf.len().min(8);
-                // 值匹配：取 buf 尾部 8 字节（LE 存储时低地址在前），尝试两种对齐
-                for off in 0..n.max(1) {
-                    if n == 8 {
-                        b.copy_from_slice(&buf[..8]);
-                        let v = u64::from_le_bytes(b);
-                        if v == val {
-                            std::eprintln!("WATCHV write addr={:#x} val={val:#x} step={} pc={:#x}", addr, vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
+        if envflag("VELA_WATCH") {
+            let watch = envval("VELA_WATCH");
+            if let Some(w) = &watch {
+                let mut it = w.split(':');
+                let ws: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let we: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                if addr >= ws && addr + (buf.len() as u64) <= we {
+                    std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?} step={} pc={:#x}", addr, buf.len(), &buf[..buf.len().min(16)], vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
+                }
+            }
+        }
+        if envflag("VELA_WATCHV") {
+            if let Some(wv) = envval("VELA_WATCHV") {
+                if let Ok(mut val) = u64::from_str_radix(wv.trim_start_matches("0x"), 16) {
+                    let mut b = [0u8; 8];
+                    let n = buf.len().min(8);
+                    // 值匹配：取 buf 尾部 8 字节（LE 存储时低地址在前），尝试两种对齐
+                    for off in 0..n.max(1) {
+                        if n == 8 {
+                            b.copy_from_slice(&buf[..8]);
+                            let v = u64::from_le_bytes(b);
+                            if v == val {
+                                std::eprintln!("WATCHV write addr={:#x} val={val:#x} step={} pc={:#x}", addr, vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
+                            }
                         }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -525,6 +535,25 @@ if let Some(w) = &watch {
                     unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), h0 as *mut u8, buf.len()); }
                     return;
                 }
+            }
+        }
+        // 写快路径：整段落在单个页（缓存或已映射）内直接拷贝
+        if addr + buf.len() as u64 <= (addr / PAGE) * PAGE + PAGE {
+            let idx = addr / PAGE;
+            {
+                let (cidx, cptr) = *self.wcache.borrow();
+                if cidx == idx && !cptr.is_null() {
+                    let off = (addr - idx * PAGE) as usize;
+                    unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), cptr.add(off), buf.len()); }
+                    return;
+                }
+            }
+            if let Some(p) = self.pages.get_mut(&idx) {
+                let ptr = p.as_mut_ptr();
+                *self.wcache.borrow_mut() = (idx, ptr);
+                let off = (addr - idx * PAGE) as usize;
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.add(off), buf.len()); }
+                return;
             }
         }
         if let Some(a) = self.check(addr, buf.len(), true) {
@@ -588,6 +617,9 @@ impl GuestMem for Memory {
     fn take_fault(&mut self) -> Option<u64> { Memory::take_fault(self) }
     fn read(&self, addr: u64, buf: &mut [u8]) {
         self.read_into(addr, buf);
+    }
+    fn page_ro(&self, idx: u64) -> Option<*const u8> {
+        Memory::page_ro(self, idx)
     }
     fn write(&mut self, addr: u64, buf: &[u8]) {
         self.write_bytes(addr, buf);

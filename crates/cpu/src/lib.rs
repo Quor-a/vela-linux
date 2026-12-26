@@ -9,6 +9,8 @@ pub trait GuestMem {
     fn write(&mut self, addr: u64, buf: &[u8]);
     /// 取走未映射/越权访问的故障地址（None=无故障）
     fn take_fault(&mut self) -> Option<u64> { None }
+    /// 取指优化：返回页宿主指针（None=走通用 read）
+    fn page_ro(&self, _idx: u64) -> Option<*const u8> { None }
 }
 
 impl GuestMem for Vec<u8> {
@@ -109,12 +111,22 @@ impl Cpu {
             std::eprintln!("[cpu] run start pc={:#x} x0={:#x} x30={:#x} sp={:#x} blocked={}", self.pc, self.x[0], self.x[30], self.sp, self.blocked);
         }
         let trace = std::env::var("VELA_TRACE").is_ok();
+        let debug_now = trace
+            || std::env::var("VELA_TRACE_FROM").is_ok()
+            || std::env::var("VELA_IMMDBG2").is_ok()
+            || std::env::var("VELA_PROBE").is_ok()
+            || std::env::var("VELA_PCDUMP").is_ok()
+            || std::env::var("VELA_WATCH").is_ok()
+            || std::env::var("VELA_MAX_STEPS").is_ok();
         let trace_from: u64 = std::env::var("VELA_TRACE_FROM").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let immdbg2 = std::env::var("VELA_IMMDBG2").is_ok();
         let probe = std::env::var("VELA_PROBE").is_ok();
         let pcdumps: Vec<u64> = std::env::var("VELA_PCDUMP").ok().map(|s| s.split(',').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
         let max_steps: u64 = std::env::var("VELA_MAX_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let mut steps = 0u64;
+        let mut fetch_idx: u64 = u64::MAX;
+        let mut fetch_ptr: *const u8 = std::ptr::null();
+        let mut fetch_ptr_valid = false;
         let mut watch: Vec<(usize, u64)> = if std::env::var("VELA_WATCH").is_ok() {
             std::env::var("VELA_WATCH").ok()
             .map(|w| w.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).collect::<Vec<usize>>())
@@ -123,36 +135,59 @@ impl Cpu {
         } else { Vec::new() };
         loop {
             steps += 1;
-            STEP.store(steps, std::sync::atomic::Ordering::Relaxed);
-            PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
-            if immdbg2 && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
-                let mut tmp = [0u8; 8]; let mut tp = [0u8; 8];
-                mem.read(self.x[0], &mut tmp);
-                mem.read(self.x[2] + 8, &mut tp);
-                std::eprintln!("[PM] pc={:#x} x0={:#x} x2={:#x} x3={:#x} mem[x0]={:#x} mem[fp]={:#x}", self.pc, self.x[0], self.x[2], self.x[3],
-                    u64::from_le_bytes(tmp), u64::from_le_bytes(tp));
-            }
-            for (r, old) in &watch {
-                let v = self.x[*r];
-                if v != *old {
-                    eprintln!("WATCH x{}={:#x} (was {:#x}) at pc={:#x}", r, v, old, self.pc);
+            if debug_now {
+                STEP.store(steps, std::sync::atomic::Ordering::Relaxed);
+                PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
+                if immdbg2 && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
+                    let mut tmp = [0u8; 8]; let mut tp = [0u8; 8];
+                    mem.read(self.x[0], &mut tmp);
+                    mem.read(self.x[2] + 8, &mut tp);
+                    std::eprintln!("[PM] pc={:#x} x0={:#x} x2={:#x} x3={:#x} mem[x0]={:#x} mem[fp]={:#x}", self.pc, self.x[0], self.x[2], self.x[3],
+                        u64::from_le_bytes(tmp), u64::from_le_bytes(tp));
+                }
+                for (r, old) in &watch {
+                    let v = self.x[*r];
+                    if v != *old {
+                        eprintln!("WATCH x{}={:#x} (was {:#x}) at pc={:#x}", r, v, old, self.pc);
+                    }
+                }
+                for (r, old) in watch.iter_mut() { *old = self.x[*r]; }
+                if pcdumps.contains(&self.pc) {
+                    eprintln!("[PCDUMP pc={:#x}]", self.pc);
+                    for k in 0..31 { eprintln!("  x{}={:#x}", k, self.x[k]); }
+                }
+                if steps > max_steps {
+                    panic!("step limit exceeded at pc={:#x} insn={:#010x}", self.pc, {
+                        let mut b = [0u8; 4];
+                        mem.read(self.pc, &mut b);
+                        u32::from_le_bytes(b)
+                    });
                 }
             }
-            for (r, old) in watch.iter_mut() { *old = self.x[*r]; }
-            if pcdumps.contains(&self.pc) {
-                eprintln!("[PCDUMP pc={:#x}]", self.pc);
-                for k in 0..31 { eprintln!("  x{}={:#x}", k, self.x[k]); }
+            // 取指快路径：缓存当前指令页宿主指针（版本号失效）
+            let fidx = self.pc / 4096;
+            if fidx != fetch_idx {
+                match mem.page_ro(fidx) {
+                    Some(p) => { fetch_idx = fidx; fetch_ptr = p; fetch_ptr_valid = true; }
+                    None => { fetch_ptr_valid = false; fetch_idx = fidx; }
+                }
             }
-            if steps > max_steps {
-                panic!("step limit exceeded at pc={:#x} insn={:#010x}", self.pc, {
+            let i: u32 = if fetch_ptr_valid {
+                let off = (self.pc - fidx * 4096) as usize;
+                if off <= 4096 - 4 {
                     let mut b = [0u8; 4];
-                    mem.read(self.pc, &mut b);
+                    b.copy_from_slice(unsafe { std::slice::from_raw_parts(fetch_ptr.add(off), 4) });
                     u32::from_le_bytes(b)
-                });
-            }
-            let mut insn = [0u8; 4];
-            mem.read(self.pc, &mut insn);
-            let i = u32::from_le_bytes(insn);
+                } else {
+                    let mut insn = [0u8; 4];
+                    mem.read(self.pc, &mut insn);
+                    u32::from_le_bytes(insn)
+                }
+            } else {
+                let mut insn = [0u8; 4];
+                mem.read(self.pc, &mut insn);
+                u32::from_le_bytes(insn)
+            };
             if probe {
                 if self.pc == 0x4029b4d0 {
                     let lr = self.x[30];
