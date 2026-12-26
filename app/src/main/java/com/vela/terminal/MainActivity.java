@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.16";
+        String ver = "v0.9.17";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -116,9 +116,11 @@ public class MainActivity extends Activity {
                 if (!vshF.exists()) throw new RuntimeException("解压完成但 rootfs/bin/vsh 不存在（entries=" + stat[0] + " files=" + stat[1] + "）");
                 writeAll(marker, ver.getBytes("UTF-8"));
                 chmodR(new File(rootfsDir));
+                File pyF = new File(rootfsDir, "usr/bin/python3.12");
                 File b = new File(binDir, "libvela.so");
                 if (b.exists()) b.setExecutable(true, false);
-                bootStat = "rootfs 解压 OK entries=" + stat[0] + " files=" + stat[1];
+                bootStat = "rootfs 解压 OK entries=" + stat[0] + " files=" + stat[1]
+                        + " py=" + (pyF.exists() ? String.valueOf(pyF.length()) : "缺失");
             } catch (Exception e) {
                 bootStat = "rootfs 解压失败: " + e;
                 marker.delete();
@@ -257,9 +259,9 @@ public class MainActivity extends Activity {
         String banner;
         try {
             File lv = new File(ndir, "libvela.so");
-            banner = "[VelaTerminal v0.9.16 | libvela " + lv.length() + "B | " + bootStat + "]";
+            banner = "[VelaTerminal v0.9.17 | libvela " + lv.length() + "B | " + bootStat + "]";
         } catch (Exception e) {
-            banner = "[VelaTerminal v0.9.16 | libvela info err: " + e + " | " + bootStat + "]";
+            banner = "[VelaTerminal v0.9.17 | libvela info err: " + e + " | " + bootStat + "]";
         }
         VelSession s = new VelSession(cmd, getFilesDir().getAbsolutePath(), env, null, banner);
         final VelSession fs = s;
