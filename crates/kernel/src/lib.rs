@@ -342,6 +342,16 @@ impl Memory {
     }
     /// 内核权威写：绕过权限检查（加载器/mmap 预读写代码段等）
     pub fn write_raw(&mut self, addr: u64, buf: &[u8]) {
+        if std::env::var("VELA_MWATCH").is_ok() {
+            let mw: Vec<(u64, usize)> = std::env::var("VELA_MWATCH").ok()
+                .map(|w| w.split(',').filter_map(|x| { let mut it = x.split(':'); let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?; let l = it.next().and_then(|l| l.parse().ok()).unwrap_or(8); Some((a, l)) }).collect())
+                .unwrap_or_default();
+            for (ma, ml) in &mw {
+                if addr < ma + *ml as u64 && *ma < addr + buf.len() as u64 {
+                    std::eprintln!("[MW-W] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(16)]);
+                }
+            }
+        }
         if std::env::var("VELA_SYSTRACE").is_ok() {
             std::eprintln!("[wraw] dst={:#x} len={:#x} head={:02x?}", addr, buf.len(), &buf[..buf.len().min(8)]);
         }
@@ -395,6 +405,16 @@ fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= add
     /// 跨页安全读（写入调用方缓冲，避免每指令分配）
     pub fn read_into(&self, addr: u64, out: &mut [u8]) {
         let len = out.len();
+        if std::env::var("VELA_MWATCH").is_ok() {
+            let mw: Vec<(u64, usize)> = std::env::var("VELA_MWATCH").ok()
+                .map(|w| w.split(',').filter_map(|x| { let mut it = x.split(':'); let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?; let l = it.next().and_then(|l| l.parse().ok()).unwrap_or(8); Some((a, l)) }).collect())
+                .unwrap_or_default();
+            for (ma, ml) in &mw {
+                if addr < ma + *ml as u64 && *ma < addr + len as u64 {
+                    std::eprintln!("[MW-R] src={:#x} len={:#x} out={:02x?}", addr, len, &out[..out.len().min(16)]);
+                }
+            }
+        }
         if !self.native.is_empty() {
             if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + len as u64 - 1)) {
                 if h1 - h0 == len as u64 - 1 {
@@ -461,6 +481,15 @@ fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= add
     /// 跨页安全写
     #[track_caller]
     pub fn write_bytes(&mut self, addr: u64, buf: &[u8]) {
+        if std::env::var("VELA_F0WATCH").is_ok() {
+            let pat = [0xf0u8; 8];
+            for k in 0..buf.len().saturating_sub(7) {
+                if &buf[k..k+8] == &pat[..] {
+                    std::eprintln!("[F0W] dst={:#x} len={:#x} at={} head={:02x?}", addr, buf.len(), k, &buf[..buf.len().min(24)]);
+                    break;
+                }
+            }
+        }
         if envflag("VELA_WMEM") && addr >= 0x7efc00000 && addr < 0x7efe00000 {
             std::eprintln!("[KWR] addr={:#x} len={} head={:02x?} site={}", addr, buf.len(), &buf[..buf.len().min(8)], std::panic::Location::caller());
         }

@@ -112,7 +112,7 @@ impl Cpu {
         let trace_from: u64 = std::env::var("VELA_TRACE_FROM").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let immdbg2 = std::env::var("VELA_IMMDBG2").is_ok();
         let probe = std::env::var("VELA_PROBE").is_ok();
-        let pcdump: u64 = std::env::var("VELA_PCDUMP").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(u64::MAX);
+        let pcdumps: Vec<u64> = std::env::var("VELA_PCDUMP").ok().map(|s| s.split(',').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
         let max_steps: u64 = std::env::var("VELA_MAX_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let mut steps = 0u64;
         let mut watch: Vec<(usize, u64)> = if std::env::var("VELA_WATCH").is_ok() {
@@ -139,7 +139,7 @@ impl Cpu {
                 }
             }
             for (r, old) in watch.iter_mut() { *old = self.x[*r]; }
-            if self.pc == pcdump {
+            if pcdumps.contains(&self.pc) {
                 eprintln!("[PCDUMP pc={:#x}]", self.pc);
                 for k in 0..31 { eprintln!("  x{}={:#x}", k, self.x[k]); }
             }
@@ -1752,7 +1752,21 @@ impl Cpu {
                         (4, v)
                     }
                 }
-                0xE => (1, imm8 as u64), // 字节填充（仅 MOVI）
+                0xE => {
+                    // u=0: MOVI .16B 字节填充；u=1: MOVI Dd/.2D mask 展开
+                    //（imm8 每个比特 → 一字节 0xFF/0x00，byte k = bit k；
+                    //  qemu 实测 0x2f07e600(imm8=0xF0) → d0=0xFFFFFFFF00000000，
+                    //  0x4f07e600 → 0xF0F0F0F0F0F0F0F0）
+                    if u == 1 {
+                        let mut m = 0u64;
+                        for k in 0..8 {
+                            if (imm8 >> k) & 1 == 1 { m |= 0xFFu64 << (8 * k); }
+                        }
+                        (8, m)
+                    } else {
+                        (1, imm8 as u64)
+                    }
+                }
                 0xC => (4, ((imm8 as u64) << 8) | 0xFF), // MSL 8
                 0xD => (4, ((imm8 as u64) << 16) | 0xFFFF), // MSL 16
                 _ => {
@@ -2660,21 +2674,15 @@ impl Cpu {
             let ugn_v = |b: &[u8], e: usize| -> u64 { read_int(&b[..e]) };
             match opcode {
                 0b001000 => {
-                    // SQADD/UQADD（3-reg-same，U=0/1）：饱和加
-                    let smin = match esz { 1 => -128i64, 2 => -32768, 4 => -2147483648, _ => -9223372036854775808 };
-                    let smax = match esz { 1 => 127i64, 2 => 32767, 4 => 2147483647, _ => 9223372036854775807 };
-                    let umax = match esz { 1 => 0xFFu64, 2 => 0xFFFF, 4 => 0xFFFF_FFFF, _ => u64::MAX };
-                    for k in 0..lanes {
-                        let av = &va[k * esz..k * esz + esz];
-                        let bv = &vb[k * esz..k * esz + esz];
-                        let v: u64 = if u == 1 {
-                            let s = ugn_v(av, esz).saturating_add(ugn_v(bv, esz));
-                            if s > umax { umax } else { s }
-                        } else {
-                            let s = sgn_v(av, esz).saturating_add(sgn_v(bv, esz));
-                            if s > smax { smax as u64 } else if s < smin { smin as u64 } else { s as u64 }
-                        };
-                        out[k * esz..k * esz + esz].copy_from_slice(&v.to_le_bytes()[..esz]);
+                    // SSUBL/USUBL（3-reg-same，U=0/1）：加宽减；esz=窄 lane 宽，结果 2esz；q=1（SSUBL2）窄源取高 8 字节
+                    let d = esz * 2;
+                    let off = if q == 1 { 8 } else { 0 };
+                    let ld = 8 / esz;
+                    for k in 0..ld {
+                        let a = if u == 1 { ugn_v(&va[off + k * esz..], esz) as i64 } else { sgn_v(&va[off + k * esz..], esz) };
+                        let b = if u == 1 { ugn_v(&vb[off + k * esz..], esz) as i64 } else { sgn_v(&vb[off + k * esz..], esz) };
+                        let s = (a - b) as u64;
+                        out[k * d..k * d + d].copy_from_slice(&s.to_le_bytes()[..d]);
                     }
                 }
                 0b001001 => {
@@ -2719,10 +2727,12 @@ impl Cpu {
                     }
                 }
                 0b000000 | 0b000100 => {
-                    // SADDL/UADDL (000000) / SADDW/UADDW (000100)：加宽加；esz=窄 lane 宽，q=1 时窄源取高 8 字节
+                    // SADDL/SUBL (000000, 窄×窄加宽；U=1 时 SUBL 为减) / SADDW/SUBW (000100, Vn 宽+Vm 窄)
+                    // q=1（*2 变体）：两个窄源取高 8 字节；W 系列的 Vn 是全 128 位宽向量不取半
                     let d = esz * 2;
-                    let off = if opcode == 0b000000 && q == 1 { 8 } else { 0 };
+                    let off = if q == 1 { 8 } else { 0 };
                     let ld = 8 / esz;
+                    let is_sub = opcode == 0b000000 && u == 1;
                     for k in 0..ld {
                         let (ai, bi) = if opcode == 0b000000 {
                             (off + k * esz, off + k * esz)
@@ -2733,7 +2743,7 @@ impl Cpu {
                         let (ra, rb) = if opcode == 0b000100 { (d, esz) } else { (esz, esz) };
                         let a = if u == 1 { ugn_v(&va[ai..], ra) as i64 } else { sgn_v(&va[ai..], ra) };
                         let b = if u == 1 { ugn_v(&vb[bi..], rb) as i64 } else { sgn_v(&vb[bi..], rb) };
-                        let s = (a + b) as u64;
+                        let s = if is_sub { (a - b) as u64 } else { (a + b) as u64 };
                         out[k * d..k * d + d].copy_from_slice(&s.to_le_bytes()[..d]);
                     }
                 }
@@ -2973,9 +2983,22 @@ impl Cpu {
                         out[k * esz..k * esz + esz].copy_from_slice(&v.to_le_bytes()[..esz]);
                     }
                 }
-                0b001100 | 0b001101 => {
-                    // CMGE/CMHS (001100)、CMGT/CMHI (001101)：U=0 有符号 GE/GT，U=1 无符号 HS/HI
-                    let eq_ok = opcode == 0b001100;
+                0b001100 => {
+                    // SSUBW/USUBW（3-reg-same，U=0/1）：Vn 全 128 位宽 lane(2esz) - signext(Vm 窄 esz)
+                    // q=1（SSUBW2）：窄源 Vm 取高 8 字节；q=0 用低 8 字节
+                    let d = esz * 2;
+                    let off = if q == 1 { 8 } else { 0 };
+                    let ld = 8 / esz;
+                    for k in 0..ld {
+                        let a = if u == 1 { ugn_v(&va[k * d..], d) as i64 } else { sgn_v(&va[k * d..], d) };
+                        let b = if u == 1 { ugn_v(&vb[off + k * esz..], esz) as i64 } else { sgn_v(&vb[off + k * esz..], esz) };
+                        let s = (a - b) as u64;
+                        out[k * d..k * d + d].copy_from_slice(&s.to_le_bytes()[..d]);
+                    }
+                }
+                0b001101 | 0b001111 => {
+                    // CMGT/CMHI (001101)、CMGE/CMHS (001111)：U=0 有符号 GT/GE，U=1 无符号 HI/HS
+                    let eq_ok = opcode == 0b001111;
                     for k in 0..lanes {
                         let hit = if u == 0 {
                             let a = sgn_v(&va[k * esz..], esz);
