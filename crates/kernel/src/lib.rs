@@ -248,6 +248,17 @@ pub struct Memory {
     pub native: Vec<(u64, u64, u64)>,
 }
 
+// 热路径环境开关缓存（write_bytes/read_bytes 每指令调用，env::var 加锁太贵）
+fn envflag(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::collections::HashMap<String, bool>> = OnceLock::new();
+    CACHE.get_or_init(|| std::env::vars().map(|(k, v)| (k, !v.is_empty() || true)).collect()).get(name).copied().unwrap_or(false)
+}
+fn envval(name: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+    CACHE.get_or_init(|| std::env::vars().collect()).get(name).cloned()
+}
 impl Memory {
     pub fn new(_base: u64, _size: u64) -> Self {
         Memory { pages: std::collections::HashMap::new(), prot: std::collections::HashMap::new(), fault: std::cell::Cell::new(None), stack_top: 0, native: Vec::new() }
@@ -379,7 +390,33 @@ impl Memory {
         self.pages.get(&idx).map(|p| &**p)
     }
     /// 探针辅助
+
 fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= addr + len as u64 && (pa - addr) as usize + 8 <= len }
+    /// 跨页安全读（写入调用方缓冲，避免每指令分配）
+    pub fn read_into(&self, addr: u64, out: &mut [u8]) {
+        let len = out.len();
+        if !self.native.is_empty() {
+            if let (Some(h0), Some(h1)) = (self.native_xlate(addr), self.native_xlate(addr + len as u64 - 1)) {
+                if h1 - h0 == len as u64 - 1 {
+                    unsafe { std::ptr::copy_nonoverlapping(h0 as *const u8, out.as_mut_ptr(), len); }
+                    return;
+                }
+            }
+        }
+        if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
+        let mut done = 0usize;
+        while done < len {
+            let a = addr + done as u64;
+            let in_page = (a & (PAGE - 1)) as usize;
+            let n = ((PAGE as usize) - in_page).min(len - done);
+            let idx = a / PAGE;
+            match self.pages.get(&idx).map(|p| &**p) {
+                Some(p) => out[done..done + n].copy_from_slice(&p[in_page..in_page + n]),
+                None => {}
+            }
+            done += n;
+        }
+    }
     /// 跨页安全读
     pub fn read_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
         if let Some(a) = self.check(addr, len, false) { self.fault.set(Some(a)); }
@@ -406,7 +443,7 @@ fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= add
             }
             done += n;
         }
-        if std::env::var("VELA_RPROBE").is_ok() {
+        if envflag("VELA_RPROBE") {
             for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
                 if addr <= pa && addr + len as u64 > pa && Self::off8_ok(addr, len, pa) {
                     let off = (pa - addr) as usize;
@@ -424,10 +461,10 @@ fn off8_ok(addr: u64, len: usize, pa: u64) -> bool { addr <= pa && pa + 8 <= add
     /// 跨页安全写
     #[track_caller]
     pub fn write_bytes(&mut self, addr: u64, buf: &[u8]) {
-        if std::env::var("VELA_WMEM").is_ok() && addr >= 0x7efc00000 && addr < 0x7efe00000 {
+        if envflag("VELA_WMEM") && addr >= 0x7efc00000 && addr < 0x7efe00000 {
             std::eprintln!("[KWR] addr={:#x} len={} head={:02x?} site={}", addr, buf.len(), &buf[..buf.len().min(8)], std::panic::Location::caller());
         }
-        let watch = std::env::var("VELA_WATCH").ok();
+        let watch = envval("VELA_WATCH");
 if let Some(w) = &watch {
     let mut it = w.split(':');
     let ws: u64 = it.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
@@ -436,7 +473,7 @@ if let Some(w) = &watch {
         std::eprintln!("WATCH write addr={:#x} len={} buf={:02x?} step={} pc={:#x}", addr, buf.len(), &buf[..buf.len().min(16)], vela_cpu::STEP.load(std::sync::atomic::Ordering::Relaxed), vela_cpu::PC.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
-        if let Some(wv) = std::env::var("VELA_WATCHV").ok() {
+        if let Some(wv) = envval("VELA_WATCHV") {
             if let Ok(mut val) = u64::from_str_radix(wv.trim_start_matches("0x"), 16) {
                 let mut b = [0u8; 8];
                 let n = buf.len().min(8);
@@ -462,7 +499,7 @@ if let Some(w) = &watch {
             }
         }
         if let Some(a) = self.check(addr, buf.len(), true) {
-            if std::env::var("VELA_WMEM").is_ok() {
+            if envflag("VELA_WMEM") {
                 let prot = self.prot.get(&(a / PAGE)).copied();
                 std::eprintln!("[WDROP] addr={:#x} fault={:#x} prot={:?}", addr, a, prot);
             }
@@ -475,7 +512,7 @@ if let Some(w) = &watch {
             let n = ((PAGE as usize) - in_page).min(buf.len() - done);
             let idx = a / PAGE;
             let pg = self.page_mut(idx);
-            if std::env::var("VELA_WPROBE").is_ok() {
+            if envflag("VELA_WPROBE") {
                 let base = idx * PAGE;
                 for pa in [0x7efd1f140u64, 0x7efd1c008u64] {
                     if base <= pa && pa + 8 <= base + PAGE {
@@ -521,8 +558,7 @@ if let Some(w) = &watch {
 impl GuestMem for Memory {
     fn take_fault(&mut self) -> Option<u64> { Memory::take_fault(self) }
     fn read(&self, addr: u64, buf: &mut [u8]) {
-        let got = self.read_bytes(addr, buf.len());
-        buf.copy_from_slice(&got);
+        self.read_into(addr, buf);
     }
     fn write(&mut self, addr: u64, buf: &[u8]) {
         self.write_bytes(addr, buf);

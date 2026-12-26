@@ -109,6 +109,9 @@ impl Cpu {
             std::eprintln!("[cpu] run start pc={:#x} x0={:#x} x30={:#x} sp={:#x} blocked={}", self.pc, self.x[0], self.x[30], self.sp, self.blocked);
         }
         let trace = std::env::var("VELA_TRACE").is_ok();
+        let trace_from: u64 = std::env::var("VELA_TRACE_FROM").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let immdbg2 = std::env::var("VELA_IMMDBG2").is_ok();
+        let probe = std::env::var("VELA_PROBE").is_ok();
         let pcdump: u64 = std::env::var("VELA_PCDUMP").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(u64::MAX);
         let max_steps: u64 = std::env::var("VELA_MAX_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
         let mut steps = 0u64;
@@ -122,7 +125,7 @@ impl Cpu {
             steps += 1;
             STEP.store(steps, std::sync::atomic::Ordering::Relaxed);
             PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
-            if std::env::var("VELA_IMMDBG2").is_ok() && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
+            if immdbg2 && (self.pc == 0x401cbdd0 || self.pc == 0x401cbde0 || self.pc == 0x401cbde4) {
                 let mut tmp = [0u8; 8]; let mut tp = [0u8; 8];
                 mem.read(self.x[0], &mut tmp);
                 mem.read(self.x[2] + 8, &mut tp);
@@ -150,7 +153,7 @@ impl Cpu {
             let mut insn = [0u8; 4];
             mem.read(self.pc, &mut insn);
             let i = u32::from_le_bytes(insn);
-            if std::env::var("VELA_PROBE").is_ok() {
+            if probe {
                 if self.pc == 0x4029b4d0 {
                     let lr = self.x[30];
                     std::eprintln!("[SETSTR] pc={:#x} lr={:#x}", self.pc, lr);
@@ -186,7 +189,7 @@ impl Cpu {
                     std::eprintln!("[FWCPC] {:#x}", pcv);
                 }
             }
-            if trace && steps > { std::env::var("VELA_TRACE_FROM").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) } {
+            if trace && steps > trace_from {
                 eprintln!(
                 "	PC={:#x} I={:#010x}	R={:02x?}	f={}{}{}{} q5={:02x?} q4={:02x?} q0={:02x?} q1={:02x?} q3={:02x?} q2={:02x?} q7={:02x?}",
                 self.pc, i, self.x,
