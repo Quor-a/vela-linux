@@ -1106,6 +1106,7 @@ impl Process {
                 } else {
                     // CHILD_CLEARTID：写 0 并 futex 唤醒 join 者
                     if let Some(addr) = self.cleartid.remove(&tid) {
+                        if std::env::var("VELA_SYSTRACE").is_ok() { std::eprintln!("[thread-exit] tid={} cleartid={:#x}", tid, addr); }
                         self.mem.write_bytes(addr, &0u64.to_le_bytes());
                         if let Some(q) = self.futexes.get_mut(&addr) {
                             self.futex_woken.extend(q.drain(..));
@@ -1129,6 +1130,12 @@ impl Process {
                     snap.x[0] = 0;
                     if flags & 0x0008_0000 != 0 { snap.tpidr = a(3); } // CLONE_SET_TLS
                     if flags & 0x0010_0000 != 0 { self.mem.write_bytes(a(2), &tid.to_le_bytes()); } // PARENT_SETTID
+                    if std::env::var("VELA_SYSTRACE").is_ok() {
+                        let mut buf = [0u8; 8];
+                        self.mem.read(a(2), &mut buf);
+                        std::eprintln!("[clone] tid={} tls={:#x} a2={:#x} a3={:#x} a4={:#x} readback={:?}", tid, snap.tpidr, a(2), a(3), a(4), &buf);
+                    }
+                    if flags & 0x0100_0000 != 0 { self.mem.write_bytes(a(4), &tid.to_le_bytes()); } // CHILD_SETTID：glibc pd->tid 靠它（join 读这个字段）
                     if flags & 0x0020_0000 != 0 { self.cleartid.insert(tid, a(4)); } // CHILD_CLEARTID
                     self.live_threads.push(tid);
                     self.thread_pending.push(ThreadSpawn { tid, snap });
@@ -1490,9 +1497,27 @@ impl Process {
                     // 无提示：自顶向下找第一个无重叠的空洞（2MiB 大分配做对齐，
                     // 模拟 glibc/内核的 canonical 布局，避免 pymalloc arena 撞已映射区）
                     let align: u64 = if len >= (2 << 20) { (2 << 20) - 1 } else { PAGE - 1 };
-                    let _ = align;
-                    let mut cand = self.mmap_top.saturating_sub(len) & !(PAGE - 1);
-                    // TEMP BISECT: 单调分配（无 gap 搜索）
+                    let mut cand = self.mmap_top.saturating_sub(len) & !align;
+                    let mut guard = 0u32;
+                    loop {
+                        // 找与 [cand, cand+len) 重叠的障碍，跳到障碍起点之下
+                        let mut hit: Option<u64> = None;
+                        for (vs, ve) in &self.vmas {
+                            if cand < *ve && *vs < cand + len {
+                                hit = Some(hit.map_or(*vs, |h: u64| h.max(*vs)));
+                            }
+                        }
+                        let brk_hit = cand < self.brk + (256 << 20) && cand + len > self.brk;
+                        let floor = match (hit, brk_hit) {
+                            (Some(_), _) => hit.unwrap(),
+                            (None, true) => self.brk + (256 << 20),
+                            (None, false) => break,
+                        };
+                        if floor <= len + align { return -12; } // ENOMEM
+                        cand = (floor & !align).saturating_sub(len) & !align;
+                        guard += 1;
+                        if guard > 10000 { return -12; }
+                    }
                     self.mmap_top = cand + len;
                     cand
                 };

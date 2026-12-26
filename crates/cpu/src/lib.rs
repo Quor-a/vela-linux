@@ -936,7 +936,7 @@ impl Cpu {
         }
         // SINGLE: LDR/STR 全家族 (bits29-26 = 1110, bits25-24 != 10 排除 CCMP/CCMN)
         else if (i >> 26) & 0xF == 0xE && (i >> 24) & 0x3 != 0b10
-            && !((i >> 24) & 0x3F == 0x38 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1) {
+            && !((i >> 24) & 0x3F == 0x38 && (i >> 21) & 1 == 1 && (i >> 11) & 1 == 0) {
             let size = (i >> 30) & 0x3;
             let opc = (i >> 22) & 0x3;
             let rn = (i >> 5) & 0x1F;
@@ -1404,8 +1404,8 @@ impl Cpu {
                 if rn != 31 { self.set_r_or_sp(rn, base.wrapping_add(inc)); }
             }
         }
-        // SWP/LDADD/LDADDAL 等 LSE 原子交换/累加（grp24=0x38，bit23=1）
-        else if (i >> 24) & 0x3F == 0x38 && (i >> 23) & 1 == 1 {
+        // SWP/LDADD/LDSET 等 LSE 原子（grp24=0x38，bit21=1，bit11=0 区别于寄存器偏移 LDR/STR(=1)；A/R 位只影响序，忽略）
+        else if (i >> 24) & 0x3F == 0x38 && (i >> 21) & 1 == 1 && (i >> 11) & 1 == 0 {
             let size = (i >> 30) & 3;
             let v = (i >> 16) & 0x1F; // 源（写入值）
             let t = i & 0x1F;         // 结果（旧值）
@@ -1414,6 +1414,9 @@ impl Cpu {
             let sz = bytes_of(size);
             let old = read_int(&mem_read(mem, addr, sz));
             let opc = (i >> 10) & 0x3F;
+            if std::env::var("VELA_SYSTRACE").is_ok() {
+                std::eprintln!("SWPLD addr={:x} old={:x} opc={:o} size={} pc={:#x}", addr, old, opc, size, pc);
+            }
             let nv = if opc == 0b100000 {
                 self.r(v) // SWP
             } else {
@@ -1464,25 +1467,25 @@ impl Cpu {
                 _ => self.w(rt, v & 0xFF),
             }
         }
-        else if (i >> 24) & 0x3F == 8 && (i >> 23) & 1 == 1 && (i >> 21) & 1 == 1 && (i >> 16) & 0x1F != 0x1F {
-            // CAS/CASA/CASL/CASAL（LSE，全尺寸）：objdump 实测——bits4-0=Rt（比较+结果），
-            // bits20-16=Rs（相等时写入的值），bits15-10=0b011111（字/双字）或 0b111111（字节/半字）
+        else if (i >> 24) & 0x3F == 8 && (i >> 21) & 1 == 1 && (i >> 16) & 0x1F != 0x1F {
+            // CAS/CASA/CASL/CASAL（LSE，全尺寸）。qemu 对拍实锤字段：
+            // bits20-16 = 期望值/旧值结果（casa x0,x1,[x2] 中 x0=expected），
+            // bits4-0 = 相等时写入的新值（x1=new）。与 SWP/LDADD 的字段分工不同！
             let size = (i >> 30) & 3;
-            let t = i & 0x1F;         // 比较/结果
-            let v = (i >> 16) & 0x1F; // 新值
+            let t = (i >> 16) & 0x1F; // 期望/结果
+            let v = i & 0x1F;         // 新值
             let rn = (i >> 5) & 0x1F;
             let addr = self.r_or_sp(rn);
             let sz = bytes_of(size);
             let old = read_int(&mem_read(mem, addr, sz));
             let cmpv = if size == 3 { self.r(t) } else if size == 2 { self.r(t) & 0xFFFF_FFFF } else if size == 1 { self.r(t) & 0xFFFF } else { self.r(t) & 0xFF };
             if std::env::var("VELA_SYSTRACE").is_ok() {
-                std::eprintln!("CAS addr={:x} old={:x} cmpv={:x} eq={}", addr, old, cmpv, cmpv == old);
+                std::eprintln!("CAS addr={:x} old={:x} cmpv={:x} eq={} pc={:#x} lr={:#x}", addr, old, cmpv, cmpv == old, pc, self.x[30]);
             }
             if cmpv == old {
-                let nb = self.r(v).to_le_bytes();
-                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[LSE] addr={:#x}", addr); }
-                mem.write(addr, &nb[..sz]);
-                if std::env::var("VELA_WMEM").is_ok() { std::eprintln!("[XW] pc={:#x} addr={:#x}", pc, if false {0} else {addr}); }
+                let nv = self.r(v);
+                let nb: Vec<u8> = if size == 3 { nv.to_le_bytes().to_vec() } else if size == 2 { (nv as u32).to_le_bytes().to_vec() } else if size == 1 { (nv as u16).to_le_bytes().to_vec() } else { vec![nv as u8] };
+                mem.write(addr, &nb);
             }
             match size {
                 3 => self.w(t, old),
@@ -1500,7 +1503,7 @@ impl Cpu {
             let rt = i & 0x1F;
             let addr = self.r_or_sp(rn);
             if std::env::var("VELA_SYSTRACE").is_ok() {
-                std::eprintln!("XA addr={:x} l={} size={} rt={}", addr, l, size, rt);
+                std::eprintln!("XA addr={:x} l={} size={} rt={} pc={:#x}", addr, l, size, rt, pc);
             }
             if l == 1 {
                 let b = mem_read(mem, addr, bytes_of(size));
