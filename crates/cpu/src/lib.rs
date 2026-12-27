@@ -2414,6 +2414,24 @@ impl Cpu {
                         let v = src / (1u64 << scale) as f64;
                         if ftype == 1 { wr_d(self, rd, v) } else { wr_s(self, rd, v as f32) }
                     }
+                    4 => { // FJCVTZS（v8.3 JS 转换，qemu 实测对拍）
+                        let m = if ftype == 1 { v_rn() } else { s_rn() as f64 };
+                        let (mut result, mut overflow, mut inexact) = if m.is_nan() {
+                            (0x8000_0000u64, true, false)
+                        } else {
+                            // FE_TOWARDZERO 截断到 [-2^31, 2^31)
+                            let truncated = m.trunc();
+                            let ovf = !(truncated >= -2147483648.0 && truncated <= 2147483647.0);
+                            let r = if ovf { 0x8000_0000u64 } else { ((truncated as i32) as u32) as u64 };
+                            (r, ovf, truncated != m)
+                        };
+                        let _ = &mut result;
+                        self.w32(rd, result as u32);
+                        self.n = (result >> 31) & 1 == 1;
+                        self.z = result & 0xFFFF_FFFF == 0;
+                        self.c = inexact;
+                        self.v = overflow;
+                    }
                     _ => panic!("unimplemented fp convert rm={} insn={:#x}", rm, i),
                 }
             } else if bit21 == 1 && (i >> 10) & 3 == 0b00 {
