@@ -96,7 +96,7 @@ cp $APP/app/src/main/assets/rootfs.tar.gz $WORK/apk/assets/
 [ -f $APP/app/src/main/assets/gsh.elf ] && cp $APP/app/src/main/assets/gsh.elf $WORK/apk/assets/
 
 # 8. add dex into base.apk
-cd $WORK/apk && zip -q $WORK/base.apk classes.dex lib/arm64-v8a/*.so assets/*
+cd $WORK/apk && zip -q $WORK/base.apk classes*.dex lib/arm64-v8a/*.so assets/*
 
 # 9. align + sign（固定 keystore：签名稳定，可覆盖安装）
 $BT/zipalign -f 4 $WORK/base.apk $WORK/vela-aligned.apk

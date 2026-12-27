@@ -85,7 +85,7 @@ class MainActivity : AppCompatActivity() {
             "TERM=xterm-256color",
             "SHELL=/bin/vsh",
         )
-        val banner = "[VelaTerminal v0.9.25 | libvela " +
+        val banner = "[VelaTerminal v0.9.26 | libvela " +
             (try { java.io.File(ndir, "libvela.so").length().toString() + "B" } catch (e: Exception) { "?" }) +
             " | " + (bootStat ?: "rootfs OK") + "]"
         val vel = VelSession(cmd, filesDir.absolutePath, env, null, banner)
