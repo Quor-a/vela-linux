@@ -679,9 +679,11 @@ pub fn load_elf(mem: &mut Memory, elf: &[u8], force_base: Option<u64>) -> (u64, 
                 std::eprintln!("[load] verify dst+870={:02x?}", &back[..8]);
             }
             max_end = max_end.max(dst + p_memsz);
-            if phdr_vaddr == 0 && rd32(ph + 4) == 0x6474e550 { /* PT_GNU_EH_FRAME, skip */ }
-            if phdr_vaddr == 0 && i == 0 && p_offset == 0 {
-                phdr_vaddr = dst; // 第一个 LOAD 通常含 ELF header + phdr
+            // AT_PHDR：找包含 e_phoff 的 LOAD 段，按 vaddr-off 差值换算（bionic 静态 ELF
+            // 的 phdr 在第一个 LOAD 内但 e_phoff 是文件偏移——直接用 load_base+e_phoff
+            // 会把 0x40 当虚拟地址，__bionic_get_tls_segment 拿到坏指针 segv）
+            if phdr_vaddr == 0 && p_offset <= e_phoff as u64 && (e_phoff as u64) < p_offset + p_filesz {
+                phdr_vaddr = dst + (e_phoff as u64 - p_offset);
             }
         } else if p_type == 4 {
             // PT_NOTE
@@ -1017,12 +1019,27 @@ impl Process {
                     // 目录直通：realpath/stat 链需要中间目录存在（qemu-user 全宿主 FS 可见）
                     true
                 } else {
-                    std::fs::read(hp).ok()
-                        .and_then(|b| { if b.len() >= 20 && b[0..4] == [0x7f, b'E', b'L', b'F'] {
-                            Some(u16::from_le_bytes([b[18], b[19]]))
-                        } else { None } })
-                        .map(|m| m == 0xB7) // EM_AARCH64
-                        .unwrap_or(false)
+                    // 只读前 20 字节判 ELF magic —— 不能用 fs::read：/dev/urandom 等设备
+                    // 永不 EOF，会无限阻塞（ukernel faccessat(/dev/urandom) 卡死根因）
+                    use std::io::Read;
+                    std::fs::File::open(hp).ok().and_then(|mut f| {
+                        let mut b = vec![0u8; 20];
+                        let mut n = 0;
+                        loop {
+                            if n >= 20 { break; }
+                            match f.read(&mut b[n..]) {
+                                Ok(0) => break,
+                                Ok(k) => n += k,
+                                Err(_) => break,
+                            }
+                        }
+                        b.truncate(n);
+                        Some(b)
+                    })
+                    .filter(|b| b.len() >= 20 && b[0..4] == [0x7f, b'E', b'L', b'F'])
+                    .map(|b| u16::from_le_bytes([b[18], b[19]]))
+                    .map(|m| m == 0xB7) // EM_AARCH64
+                    .unwrap_or(false)
                 };
                 if ok { return guest.to_string(); }
             }
@@ -2479,10 +2496,14 @@ impl Process {
             }
             SYS_FACCESSAT => {
                 let path = self.mem.read_cstr(a(1));
+                std::eprintln!("[AT] dirfd={:x} path={:?}", a(0), &path);
                 let hpath = self.host_path(&path);
+                std::eprintln!("[AT2] hpath={}", hpath);
                 if std::path::Path::new(&hpath).exists() {
+                    std::eprintln!("[AT3] exists");
                     0
                 } else {
+                    std::eprintln!("[AT4] enoent");
                     ENOENT
                 }
             }
@@ -2606,6 +2627,12 @@ impl Process {
                 self.mem.write_bytes(a(0), s.as_bytes());
                 s.len() as i64
             }
+            // —— sched 系桩：musl pthread_create 前会查 scheduler，返回 SCHED_OTHER(0) 即可 ——
+            120 => 0, // sched_getscheduler -> SCHED_OTHER
+            121 => 0, // sched_setscheduler -> 成功
+            122 | 123 | 124 | 125 | 126 | 127 => 0, // sched_get/param/nice 等
+            132 => 0, // sched_get_priority_max -> 0
+            133 => 0, // sched_get_priority_min -> 0
             _ => {
                 eprintln!("[vela-kernel] unimplemented syscall {} at pc={:#x}", num, cpu.pc);
                 EINVAL
