@@ -224,7 +224,20 @@ public class TermScreen {
         }
         int idx = useAlt ? r : histBase() + r;
         if (idx < 0) idx = 0;
-        while (!useAlt && idx >= lineCount) lines[lineCount++] = blankRow(cols);
+        // 历史缓冲增长需受 CAP 约束：满时滚动丢最旧行，防止 lines[lineCount++] 越界崩溃
+        while (!useAlt && histBase() + curRowActive() >= lineCount) {
+            if (lineCount < CAP) {
+                lines[lineCount++] = blankRow(cols);
+            } else {
+                // 满：从头部丢一行（historyLines 减小 → histBase 变小，收敛不死循环）
+                System.arraycopy(lines, 1, lines, 0, lineCount - 1);
+                lineCount--;
+                lines[lineCount++] = blankRow(cols);
+                if (historyLines > 0) historyLines--;
+            }
+        }
+        idx = useAlt ? r : histBase() + r;
+        if (idx >= lineCount) idx = lineCount - 1;
         if (idx >= a.length) { // 兜底：行号越界不崩，钳到最后一行（alt 屏异常场景）
             idx = a.length - 1;
             setCurRowActive(idx);
