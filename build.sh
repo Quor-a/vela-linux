@@ -80,13 +80,15 @@ javac -encoding UTF-8 -source 8 -target 8 -classpath "$CP" -d $WORK/classes \
 $KOTLINC -jvm-target 1.8 -classpath "$CP:$WORK/classes" -d $WORK/kout \
   $(find $APP/app/src/main/java -name '*.kt') 1>&2
 
-# 6. dex（app classes + kotlin stdlib + aar classes）
-$BT/d8 --release --min-api 24 --lib $AJ \
-  --output $WORK/apk \
-  $(find $WORK/classes -name '*.class') \
-  $(find $WORK/kout -name '*.class') \
-  /workspace/tools/kotlinc/lib/kotlin-stdlib.jar \
-  "${CP_ARGS[@]}"
+# 6. dex：R8 全量收缩 → 单 classes.dex（多 dex 分片在某些设备加载不全导致 CNFE）
+find $WORK/classes -name '*.class' > $WORK/r8in.txt
+find $WORK/kout -name '*.class' >> $WORK/r8in.txt
+echo /workspace/tools/kotlinc/lib/kotlin-stdlib.jar >> $WORK/r8in.txt
+echo $(IFS=:; echo "${CP_ARGS[*]}") | tr ':' '\n' | grep -v '^$' >> $WORK/r8in.txt
+java -Xmx3g -cp /workspace/tools/r8.jar com.android.tools.r8.R8 \
+  --release --min-api 24 --lib $AJ \
+  --pg-conf $APP/rules.pro \
+  --output $WORK/apk @$WORK/r8in.txt 1>&2
 
 # 7. native lib + assets into apk
 mkdir -p $WORK/apk/lib/arm64-v8a $WORK/apk/assets

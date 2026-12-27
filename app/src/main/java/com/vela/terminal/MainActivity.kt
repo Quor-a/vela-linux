@@ -66,7 +66,7 @@ class MainActivity : AppCompatActivity() {
                 emptyList(),
             )
             setContentView(layout.root)
-            layout.showStatus("vela v0.9.27 启动中…")
+            layout.showStatus("vela v0.9.28 启动中…")
 
             newSession(bootStat)
             renderTabs()
@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity() {
             // 启动失败自报家门：崩溃堆栈直接弹窗（不依赖 logcat）
             val sw = java.io.StringWriter()
             t.printStackTrace(java.io.PrintWriter(sw))
-            val msg = "v0.9.27 启动崩溃:\n\n${sw.toString().take(3000)}"
+            val msg = "v0.9.28 启动崩溃:\n\n${sw.toString().take(3000)}"
             android.util.Log.e("VelaTerminal", "startup crash", t)
             android.app.AlertDialog.Builder(this)
                 .setTitle("启动失败")

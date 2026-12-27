@@ -1,0 +1,10 @@
+-keep class com.vela.terminal.** { *; }
+-keep class io.github.mthli.appine.** { *; }
+-keep class kotlin.Metadata { *; }
+-keep class * extends android.app.Activity { *; }
+-keep class * extends android.app.Service { *; }
+-keep class * extends android.view.View { <init>(...); }
+-keep class * implements android.os.Parcelable { *; }
+-keepclassmembers class * { @android.annotation.* <methods>; }
+-dontobfuscate
+-dontwarn **
