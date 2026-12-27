@@ -696,8 +696,9 @@ pub fn load_elf(mem: &mut Memory, elf: &[u8], force_base: Option<u64>) -> (u64, 
             interp_path = Some(String::from_utf8_lossy(s).trim_end_matches('\0').to_string());
         }
     }
-    // AT_PHDR：phdr 表映射在第一个 LOAD 段内，虚拟地址 = 首段基址 + e_phoff
-    let phdr_va = if phdr_vaddr != 0 { phdr_vaddr + e_phoff as u64 } else { load_base + e_phoff as u64 };
+    // AT_PHDR：phdr_vaddr 已按 LOAD 段换算到含 e_phoff 的虚拟地址（勿再加 e_phoff，
+    // 双加会让 AT_PHDR 偏 0x40 → vsh/__bionic_get_tls_segment 崩）；兜底退回 load_base + e_phoff
+    let phdr_va = if phdr_vaddr != 0 { phdr_vaddr } else { load_base + e_phoff as u64 };
     (load_base + e_entry, max_end, phdr_va, e_phnum as u64, e_phentsize as u64, interp_path)
 }
 
@@ -2496,14 +2497,10 @@ impl Process {
             }
             SYS_FACCESSAT => {
                 let path = self.mem.read_cstr(a(1));
-                std::eprintln!("[AT] dirfd={:x} path={:?}", a(0), &path);
                 let hpath = self.host_path(&path);
-                std::eprintln!("[AT2] hpath={}", hpath);
                 if std::path::Path::new(&hpath).exists() {
-                    std::eprintln!("[AT3] exists");
                     0
                 } else {
-                    std::eprintln!("[AT4] enoent");
                     ENOENT
                 }
             }
