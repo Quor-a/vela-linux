@@ -53,11 +53,46 @@ public class VelSession {
                 ui.post(() -> { Listener L; synchronized (VelSession.this) { L = listener; } if (L != null) L.onData(); });
             }
         } catch (IOException ignored) {
+        } finally {
+            synchronized (this) { ended = true; }
         }
         // 进程退出/崩溃提示（黑屏定位：有此行=进程结束，无此行=进程卡住没输出）
         byte[] msg = ("\r\n[vela 进程已退出 code=" + exitCode() + "]\r\n").getBytes();
         synchronized (lock) { queue.add(msg); }
         ui.post(() -> { Listener L; synchronized (VelSession.this) { L = listener; } if (L != null) L.onData(); });
+    }
+
+    public boolean ended = false;
+
+    /** 进程是否已结束（读线程停了）；feeder 据此结束 native 流。 */
+    public synchronized boolean isEnded() { return ended; }
+
+    /** 从输出队列取最多 buf.length 字节；无数据返回 0，读线程已退出且队列空返回 -1。 */
+    public int take(byte[] buf) {
+        int got = 0;
+        while (got < buf.length) {
+            byte[] chunk;
+            synchronized (lock) { chunk = queue.poll(); }
+            if (chunk == null) break;
+            int n = Math.min(buf.length - got, chunk.length);
+            System.arraycopy(chunk, 0, buf, got, n);
+            got += n;
+        }
+        if (got > 0) return got;
+        return isEnded() ? -1 : 0;
+    }
+
+    /** 写入原始字节到进程 stdin（VtSession writer 线程用）。 */
+    public void writeBytes(byte[] b) {
+        try {
+            stdin.write(b);
+            stdin.flush();
+        } catch (IOException ignored) {}
+    }
+
+    /** 等待进程退出，返回 exit code（异常时返回 -1）。 */
+    public int waitFor() {
+        try { return proc.waitFor(); } catch (Exception e) { return -1; }
     }
 
     private String exitCode() {

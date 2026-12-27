@@ -11,3 +11,6 @@
   <color name="chip">#1B2A33</color>
   <color name="divider">#1E2A33</color>
 </resources>
+
+<color name="terminal_background">#ffeff1f5</color>
+    <color name="terminal_foreground">#ff4c4f69</color>
