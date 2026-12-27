@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.19";
+        String ver = "v0.9.20";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
@@ -259,7 +259,7 @@ public class MainActivity extends Activity {
             "VELA_ROOTFS=" + rootfsDir,
             
             "HOME=/home/user",
-            "PATH=/bin:/usr/bin:/usr/sbin:/data/pkgs/*/bin",
+            "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:/data/pkgs/*/bin",
             "TERM=xterm-256color",
             "SHELL=/bin/vsh",
         };
@@ -267,9 +267,9 @@ public class MainActivity extends Activity {
         String banner;
         try {
             File lv = new File(ndir, "libvela.so");
-            banner = "[VelaTerminal v0.9.19 | libvela " + lv.length() + "B | " + bootStat + "]";
+            banner = "[VelaTerminal v0.9.20 | libvela " + lv.length() + "B | " + bootStat + "]";
         } catch (Exception e) {
-            banner = "[VelaTerminal v0.9.19 | libvela info err: " + e + " | " + bootStat + "]";
+            banner = "[VelaTerminal v0.9.20 | libvela info err: " + e + " | " + bootStat + "]";
         }
         VelSession s = new VelSession(cmd, getFilesDir().getAbsolutePath(), env, null, banner);
         final VelSession fs = s;

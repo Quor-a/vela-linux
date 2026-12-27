@@ -223,14 +223,20 @@ public class TermScreen {
             r = curRowActive(); c = 0;
         }
         int idx = useAlt ? r : histBase() + r;
+        if (idx < 0) idx = 0;
         while (!useAlt && idx >= lineCount) lines[lineCount++] = blankRow(cols);
-        a[idx][c] = writeCell(a[idx][c], ch);
+        if (idx >= a.length) { // 兜底：行号越界不崩，钳到最后一行（alt 屏异常场景）
+            idx = a.length - 1;
+            setCurRowActive(idx);
+        }
+        int cc = Math.min(Math.max(c, 0), cols - 1);
+        a[idx][cc] = writeCell(a[idx][cc], ch);
         if (wide) {
-            Cell tail = (c + 1 < cols) ? a[idx][c + 1] : null;
+            Cell tail = (cc + 1 < cols) ? a[idx][cc + 1] : null;
             if (tail != null) { tail.ch = 0; tail.attr = curAttrA() | 0x20L; }
         }
-        if (c + 1 >= cols) { pendingWrap = 1; setCurColActive(cols - 1); }
-        else setCurColActive(c + 1 + (wide ? 1 : 0));
+        if (cc + 1 >= cols) { pendingWrap = 1; setCurColActive(cols - 1); }
+        else setCurColActive(cc + 1 + (wide ? 1 : 0));
     }
     private Cell writeCell(Cell cell, char ch) {
         cell.ch = ch; cell.attr = curAttrA();
