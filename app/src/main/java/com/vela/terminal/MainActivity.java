@@ -257,7 +257,7 @@ public class MainActivity extends Activity {
         String[] cmd = new String[]{ndir + "/libvela.so", vsh};
         String[] env = {
             "VELA_ROOTFS=" + rootfsDir,
-            "VELA_DEBUG=1",
+            
             "HOME=/home/user",
             "PATH=/bin:/usr/bin:/usr/sbin:/data/pkgs/*/bin",
             "TERM=xterm-256color",
