@@ -129,7 +129,10 @@ extern "C" {
     fn fstat(fd: i32, buf: *mut u8) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn dup(oldfd: i32) -> i32;
+    #[cfg(not(target_os = "android"))]
     fn __errno_location() -> *mut i32;
+    #[cfg(target_os = "android")]
+    fn __errno() -> *mut i32;
     fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn pipe(fds: *mut i32) -> i32;
     fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
@@ -160,8 +163,16 @@ fn cstr_lit(p: &str) -> *const i8 {
     CELL.with(|c| { let mut c = c.borrow_mut(); c.clear(); c.extend_from_slice(p.as_bytes()); c.push(0); c.as_ptr() as *const i8 })
 }
 
+#[allow(unused)]
+fn errno_ptr() -> *mut i32 {
+    #[cfg(target_os = "android")]
+    { unsafe { __errno() } }
+    #[cfg(not(target_os = "android"))]
+    { unsafe { errno_ptr() } }
+}
+
 fn ns_ret(r: isize) -> i64 {
-    if r < 0 { -(unsafe { *__errno_location() } as i64) } else { r as i64 }
+    if r < 0 { -(unsafe { *errno_ptr() } as i64) } else { r as i64 }
 }
 
 /// 宿主 struct stat（x86_64 布局，144 字节）→ guest aarch64 布局（128 字节）。
@@ -807,12 +818,19 @@ impl Process {
                     }
                     b
                 }
-                Err(e) => panic!("cannot read interpreter {} ({}): {}", ip, host_ip, e),
+                Err(_) => {
+                    // 解释器读不到（如直通误入 Android bionic）：按静态执行回退，
+                    // 不 panic —— ld.so 缺失时 glibc 动态程序反正跑不了
+                    eprintln!("[vela] interpreter {} unreadable, running as static", host_ip);
+                    Vec::new()
+                }
             };
+            if !ibytes.is_empty() {
             let (ie, _, _, _, _, _) = load_elf(&mut mem, &ibytes, Some(INTERP_BASE));
             at_base = INTERP_BASE;
             at_entry = entry;
             entry = ie;
+            }
         }
 
         // 构造栈：argv/envp/auxv
@@ -1013,7 +1031,12 @@ impl Process {
         // qemu-user 语义对齐：绝对路径在 rootfs 内不存在、但宿主同名路径存在时直通宿主
         //（qemu-user 无 chroot：guest 绝对路径直接命中宿主 FS；仅 -L 前缀重定向库搜索）
         // 守卫：仅当宿主目标是 aarch64 ELF 或目录时直通，防止误入宿主 x86-64 二进制
-        if guest.starts_with('/') && !std::path::Path::new(&p).exists() {
+        // Android 宿主系统目录一律不直通：/system 等下的 bionic ELF 也是 aarch64，
+        // 直通会让 guest 命中宿主二进制（curl→/system/bin/curl，解释器 linker64 崩溃）
+        const HOST_DENY: [&str; 7] =
+            ["/system", "/vendor", "/product", "/apex", "/data", "/odm", "/linkerconfig"];
+        if guest.starts_with('/') && !std::path::Path::new(&p).exists()
+            && !HOST_DENY.iter().any(|d| guest == *d || guest.starts_with(&format!("{}/", d))) {
             let hp = std::path::Path::new(guest);
             if hp.exists() {
                 let ok = if hp.is_dir() {
@@ -1795,7 +1818,7 @@ impl Process {
                     let mut c = p.into_bytes(); c.push(0);
                     let r = unsafe { chmod(c.as_ptr().cast(), a(2) as u32) };
                     let mut rr = r as isize;
-                    if rr < 0 { rr = -(unsafe { *__errno_location() } as isize); }
+                    if rr < 0 { rr = -(unsafe { *errno_ptr() } as isize); }
                     ns_ret(rr)
                 }
             }
@@ -1865,7 +1888,7 @@ impl Process {
                 let req = self.mem.read_bytes(a(0), 16);
                 let mut rem = [0u8; 16];
                 let r = unsafe { nanosleep(req.as_ptr(), rem.as_mut_ptr()) };
-                if r < 0 { -(unsafe { *__errno_location() } as i64) }
+                if r < 0 { -(unsafe { *errno_ptr() } as i64) }
                 else {
                     if a(1) != 0 { self.mem.write_bytes(a(1), &rem); }
                     0
@@ -2187,12 +2210,12 @@ impl Process {
                     // F_GETFD / F_SETFD
                     if a(1) == 1 {
                         let r = unsafe { fcntl(a(0) as i32, 1, 0) };
-                        if r >= 0 { r as i64 } else { -unsafe { *__errno_location() } as i64 }
+                        if r >= 0 { r as i64 } else { -unsafe { *errno_ptr() } as i64 }
                     } else { 0 }
                 } else if a(1) == 3 {
                     // F_GETFL
                     let r = unsafe { fcntl(a(0) as i32, 3, 0) };
-                    if r >= 0 { r as i64 } else { -unsafe { *__errno_location() } as i64 }
+                    if r >= 0 { r as i64 } else { -unsafe { *errno_ptr() } as i64 }
                 } else {
                     0
                 }
