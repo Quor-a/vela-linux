@@ -23,6 +23,7 @@ mkdir -p $WORK/apk/lib/arm64-v8a $WORK/apk/assets
 cp $APP/app/src/main/jniLibs/arm64-v8a/*.so $WORK/apk/lib/arm64-v8a/
 cp $APP/app/src/main/assets/gsh.elf $WORK/apk/assets/ 2>/dev/null || true
 cp $APP/app/src/main/assets/rootfs.tar.gz $WORK/apk/assets/
+cp $APP/app/src/main/assets/alpine.tar.gz $WORK/apk/assets/ 2>/dev/null
 # 6. add dex + resources into base.apk
 cd $WORK/apk && zip -q $WORK/base.apk classes.dex lib/arm64-v8a/*.so assets/*
 # 7. align + sign（固定 keystore：签名稳定，可覆盖安装）

@@ -92,15 +92,20 @@ public class MainActivity extends Activity {
         rootfsDir = new File(files, "rootfs").getAbsolutePath();
         binDir = new File(files, "bin").getAbsolutePath();
         new File(binDir).mkdirs();
-        String ver = "v0.9.17";
+        String ver = "v0.9.19";
         File marker = new File(files, ".vela_version");
         boolean need = false;
         try {
             if (!marker.exists() || !ver.equals(new String(readAll(new FileInputStream(marker)), "UTF-8"))) need = true;
         } catch (Exception e) { need = true; }
         // 自愈（Termux 式）：不信任版本标记，每次启动直接验关键文件
+        String distro = readDistro();
         File pyChk = new File(rootfsDir, "usr/bin/python3.12");
-        if (!pyChk.exists() || pyChk.length() < 1000000) need = true;
+        if ("vela".equals(distro) && (!pyChk.exists() || pyChk.length() < 1000000)) need = true;
+        if (!"vela".equals(distro)) {
+            File vshF = new File(rootfsDir, "bin/vsh");
+            if (!vshF.exists()) need = true;
+        }
         if (need) {
             // 残缺 rootfs（上次解压静默失败）强制重来
             File vshF = new File(rootfsDir, "bin/vsh");
@@ -262,9 +267,9 @@ public class MainActivity extends Activity {
         String banner;
         try {
             File lv = new File(ndir, "libvela.so");
-            banner = "[VelaTerminal v0.9.17 | libvela " + lv.length() + "B | " + bootStat + "]";
+            banner = "[VelaTerminal v0.9.19 | libvela " + lv.length() + "B | " + bootStat + "]";
         } catch (Exception e) {
-            banner = "[VelaTerminal v0.9.17 | libvela info err: " + e + " | " + bootStat + "]";
+            banner = "[VelaTerminal v0.9.19 | libvela info err: " + e + " | " + bootStat + "]";
         }
         VelSession s = new VelSession(cmd, getFilesDir().getAbsolutePath(), env, null, banner);
         final VelSession fs = s;
@@ -275,6 +280,136 @@ public class MainActivity extends Activity {
         sessions.add(s);
         current = sessions.size() - 1;
         switchTo(current);
+    }
+
+
+    // ==================== 发行版管理（设置面板） ====================
+    private static final String[][] DISTROS = {
+        // {id, 显示名, 大小提示, 下载 URL}
+        {"vela", "Vela 内置（python3.12 全家桶）", "内置", ""},
+        {"alpine", "Alpine Linux 3.24", "4.2MB", "https://gh-proxy.com/https://raw.githubusercontent.com/Quor-a/vela-linux/main/distros/alpine.tar.gz"},
+        {"ubuntu", "Ubuntu 24.04 LTS", "30MB", "https://gh-proxy.com/https://raw.githubusercontent.com/Quor-a/vela-linux/main/distros/ubuntu.tar.gz"},
+        {"debian", "Debian 13 (trixie)", "116MB", "https://gh-proxy.com/https://raw.githubusercontent.com/Quor-a/vela-linux/main/distros/debian.tar.gz"},
+    };
+
+    private String readDistro() {
+        try {
+            File f = new File(getFilesDir(), ".vela_distro");
+            if (!f.exists()) return "vela";
+            String s = new String(readAll(new FileInputStream(f)), "UTF-8").trim();
+            return s.isEmpty() ? "vela" : s;
+        } catch (Exception e) { return "vela"; }
+    }
+
+    private void writeDistro(String id) throws Exception {
+        writeAll(new File(getFilesDir(), ".vela_distro"), id.getBytes("UTF-8"));
+    }
+
+    /** ⚙ 设置面板：发行版列表 + 当前高亮 + 点击切换/下载 */
+    private void showSettings() {
+        String cur = readDistro();
+        CharSequence[] names = new CharSequence[DISTROS.length];
+        for (int i = 0; i < DISTROS.length; i++) {
+            String mark = DISTROS[i][0].equals(cur) ? "  ● 当前" : "";
+            names[i] = DISTROS[i][1] + "（" + DISTROS[i][2] + "）" + mark;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("发行版设置")
+            .setItems(names, (d, which) -> {
+                String id = DISTROS[which][0];
+                if (id.equals(cur)) return;
+                confirmSwitch(id);
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void confirmSwitch(String id) {
+        String name = id;
+        for (String[] d : DISTROS) if (d[0].equals(id)) name = d[1];
+        new AlertDialog.Builder(this)
+            .setTitle("切换到 " + name + "？")
+            .setMessage("当前 rootfs 会被删除重建，所有终端会话关闭。")
+            .setPositiveButton("切换", (d, w) -> doSwitch(id))
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void doSwitch(String id) {
+        final android.app.AlertDialog dlg = new AlertDialog.Builder(this)
+            .setTitle("切换中").setMessage("准备…").setCancelable(false).show();
+        final android.os.Handler h = new android.os.Handler(getMainLooper());
+        new Thread(() -> {
+            try {
+                String cached = new File(getFilesDir(), "distros/" + id + ".tar.gz").getAbsolutePath();
+                if (!id.equals("vela")) {
+                    File cf = new File(cached);
+                    if (!cf.exists() || cf.length() < 100000) {
+                        String url = "";
+                        for (String[] d : DISTROS) if (d[0].equals(id)) url = d[3];
+                        final String furl = url;
+                        h.post(() -> dlg.setMessage("下载中 0KB…"));
+                        new File(cf.getParent()).mkdirs();
+                        java.net.HttpURLConnection c =
+                            (java.net.HttpURLConnection) new java.net.URL(furl).openConnection();
+                        c.setConnectTimeout(30000); c.setReadTimeout(60000);
+                        c.connect();
+                        if (c.getResponseCode() != 200) throw new RuntimeException("HTTP " + c.getResponseCode());
+                        long total = c.getContentLength();
+                        InputStream in = new java.io.BufferedInputStream(c.getInputStream(), 65536);
+                        FileOutputStream fo = new FileOutputStream(cf);
+                        final long[] gotPtr = {0};
+                        byte[] b = new byte[65536]; int n; long lastPct = -1;
+                        while ((n = in.read(b)) > 0) {
+                            fo.write(b, 0, n); gotPtr[0] += n;
+                            final long pct = total > 0 ? gotPtr[0] * 100 / total : gotPtr[0] / 100000;
+                            if (pct != lastPct) { lastPct = pct;
+                                h.post(() -> dlg.setMessage(total > 0
+                                    ? "下载中 " + pct + "%（" + gotPtr[0] / 1000000 + "MB）"
+                                    : "下载中 " + gotPtr[0] / 1000000 + "MB…")); }
+                        }
+                        fo.close(); in.close(); c.disconnect();
+                        if (cf.length() < 100000) throw new RuntimeException("下载不完整 " + cf.length());
+                        final File cfc = cf;
+                    }
+                }
+                final String stat = rebuildRootfs(id, id.equals("vela") ? null : cached);
+                writeDistro(id);
+                h.post(() -> dlg.setMessage("切换完成：" + stat));
+                // 换 rootfs 必须重启全部会话（旧进程还拿着旧内存映射）
+                h.postDelayed(() -> {
+                    dlg.dismiss();
+                    runOnUiThread(() -> {
+                        for (VelSession s2 : new ArrayList<>(sessions)) s2.destroy();
+                        sessions.clear(); current = -1; refreshTabs();
+                        newSession();
+                    });
+                }, 800);
+            } catch (Exception e) {
+                String msg = "切换失败: " + e;
+                h.post(() -> { dlg.setMessage(msg); dlg.setCancelable(true); });
+            }
+        }, "distro-switch").start();
+    }
+
+    /** 删除当前 rootfs 并从 tar.gz 重建；src=null 时用 assets 内置包 */
+    private String rebuildRootfs(String id, String src) throws Exception {
+        File files = getFilesDir();
+        deleteR(new File(rootfsDir));
+        new File(files, ".vela_version").delete();
+        InputStream in;
+        if (src == null) in = getAssets().open("rootfs.tar.gz");
+        else in = new FileInputStream(src);
+        java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(in, 65536);
+        int[] stat = untar(gz, new File(rootfsDir));
+        gz.close();
+        File vshF = new File(rootfsDir, "bin/vsh");
+        if (!vshF.exists()) throw new RuntimeException("解压完成但 bin/vsh 不存在 entries=" + stat[0]);
+        chmodR(new File(rootfsDir));
+        File b = new File(binDir, "libvela.so");
+        if (b.exists()) b.setExecutable(true, false);
+        bootStat = "rootfs[" + id + "] 解压 OK entries=" + stat[0] + " files=" + stat[1];
+        return bootStat;
     }
 
     private void switchTo(int idx) {
@@ -339,6 +474,7 @@ public class MainActivity extends Activity {
     private void refreshTabs() {
         tabBar.removeAllViews();
         tabBar.addView(makeTab("＋", false, v -> newSession()));
+        tabBar.addView(makeTab("⚙", false, v -> showSettings()));
         for (int i = 0; i < sessions.size(); i++) {
             final int idx = i;
             tabBar.addView(makeTab(String.valueOf(i + 1), i == current, v -> switchTo(idx)));
