@@ -71,7 +71,8 @@ $BT/aapt2 link -o $WORK/base.apk -I $AJ --manifest $APP/app/src/main/AndroidMani
   $(for p in $LIB_PKGS; do echo --extra-packages $p; done) \
   $WORK/res.zip "${RES_ARGS[@]}"
 
-# 4. javac（app 源码 + 各库 R.java）
+# 4. javac（app 源码 + 各库 R.java）——先清空，防止上次构建残留的解包 .class 混入 dex 毒死 ART 类加载器
+rm -rf $WORK/classes $WORK/kout $WORK/apk/classes*.dex
 javac -encoding UTF-8 -source 8 -target 8 -classpath "$CP" -d $WORK/classes \
   $(find $WORK/gen -name 'R.java') \
   $(find $APP/app/src/main/java -name '*.java')
@@ -80,15 +81,16 @@ javac -encoding UTF-8 -source 8 -target 8 -classpath "$CP" -d $WORK/classes \
 $KOTLINC -jvm-target 1.8 -classpath "$CP:$WORK/classes" -d $WORK/kout \
   $(find $APP/app/src/main/java -name '*.kt') 1>&2
 
-# 6. dex：R8 全量收缩 → 单 classes.dex（多 dex 分片在某些设备加载不全导致 CNFE）
-find $WORK/classes -name '*.class' > $WORK/r8in.txt
-find $WORK/kout -name '*.class' >> $WORK/r8in.txt
-echo /workspace/tools/kotlinc/lib/kotlin-stdlib.jar >> $WORK/r8in.txt
-echo $(IFS=:; echo "${CP_ARGS[*]}") | tr ':' '\n' | grep -v '^$' >> $WORK/r8in.txt
-java -Xmx3g -cp /workspace/tools/r8.jar com.android.tools.r8.R8 \
-  --release --min-api 24 --lib $AJ \
-  --pg-conf $APP/rules.pro \
-  --output $WORK/apk @$WORK/r8in.txt 1>&2
+# 6. dex：d8 全量（多 dex）。vela 类先打包成 jar 再喂 d8（散 .class 传入时产出的 dex 会毒死 ART 类加载器）
+jar cf $WORK/vela-classes.jar -C $WORK/classes . -C $WORK/kout .
+$BT/d8 --release --min-api 24 --lib $AJ \
+  --output $WORK/apk \
+  $WORK/vela-classes.jar \
+  /workspace/tools/kotlinc/lib/kotlin-stdlib.jar \
+  "${CP_ARGS[@]}" \
+  $AARS/annotation-1.8.1.jar $AARS/annotation-jvm-1.8.1.jar \
+  $AARS/lifecycle-common-2.6.2.jar $AARS/collection-jvm-1.4.4.jar \
+  $AARS/core-common-2.2.0.jar 1>&2
 
 # 7. native lib + assets into apk
 mkdir -p $WORK/apk/lib/arm64-v8a $WORK/apk/assets
@@ -96,9 +98,12 @@ cp $APP/app/src/main/jniLibs/arm64-v8a/*.so $WORK/apk/lib/arm64-v8a/
 cp $APP/app/src/main/assets/rootfs.tar.gz $WORK/apk/assets/
 [ -f $APP/app/src/main/assets/alpine.tar.gz ] && cp $APP/app/src/main/assets/alpine.tar.gz $WORK/apk/assets/
 [ -f $APP/app/src/main/assets/gsh.elf ] && cp $APP/app/src/main/assets/gsh.elf $WORK/apk/assets/
+[ -f $APP/app/src/main/assets/busybox ] && cp $APP/app/src/main/assets/busybox $WORK/apk/assets/
+mkdir -p $WORK/apk/assets/fonts
+[ -d $APP/app/src/main/assets/fonts ] && cp $APP/app/src/main/assets/fonts/*.ttf $WORK/apk/assets/fonts/
 
 # 8. add dex into base.apk
-cd $WORK/apk && zip -q $WORK/base.apk classes*.dex lib/arm64-v8a/*.so assets/*
+cd $WORK/apk && zip -q $WORK/base.apk classes*.dex lib/arm64-v8a/*.so assets/* assets/fonts/*
 
 # 9. align + sign（固定 keystore：签名稳定，可覆盖安装）
 $BT/zipalign -f 4 $WORK/base.apk $WORK/vela-aligned.apk

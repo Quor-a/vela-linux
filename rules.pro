@@ -8,3 +8,9 @@
 -keepclassmembers class * { @android.annotation.* <methods>; }
 -dontobfuscate
 -dontwarn **
+-keep class androidx.appcompat.** { *; }
+-keep class com.google.android.material.** { *; }
+-keep class androidx.core.** { *; }
+-keep class androidx.appcompat.** { *; }
+-keep class com.google.android.material.** { *; }
+-keep class androidx.core.** { *; }
