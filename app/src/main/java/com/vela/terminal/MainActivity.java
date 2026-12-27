@@ -287,9 +287,9 @@ public class MainActivity extends Activity {
     private static final String[][] DISTROS = {
         // {id, 显示名, 大小提示, 下载 URL}
         {"vela", "Vela 内置（python3.12 全家桶）", "内置", ""},
-        {"alpine", "Alpine Linux 3.24", "4.2MB", "https://gh-proxy.com/https://raw.githubusercontent.com/Quor-a/vela-linux/main/distros/alpine.tar.gz"},
-        {"ubuntu", "Ubuntu 24.04 LTS", "30MB", "https://gh-proxy.com/https://raw.githubusercontent.com/Quor-a/vela-linux/main/distros/ubuntu.tar.gz"},
-        {"debian", "Debian 13 (trixie)", "116MB", "https://gh-proxy.com/https://raw.githubusercontent.com/Quor-a/vela-linux/main/distros/debian.tar.gz"},
+        {"alpine", "Alpine Linux 3.24", "4.2MB", "https://gh-proxy.com/https://github.com/Quor-a/vela-distros/releases/download/v1/alpine.tar.gz"},
+        {"ubuntu", "Ubuntu 24.04 LTS", "30MB", "https://gh-proxy.com/https://github.com/Quor-a/vela-distros/releases/download/v1/ubuntu.tar.gz"},
+        {"debian", "Debian 13 (trixie)", "116MB", "https://gh-proxy.com/https://github.com/Quor-a/vela-distros/releases/download/v1/debian.tar.gz"},
     };
 
     private String readDistro() {
